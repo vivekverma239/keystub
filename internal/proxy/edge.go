@@ -71,6 +71,10 @@ func NewEdge(dp DataPlane, l core.Sink) *Edge {
 type CatalogResponse struct {
 	Token    CatalogToken     `json:"token"`
 	Services []CatalogService `json:"services"`
+	// Databases the token may reach through the gateway, and the gateway
+	// (an https:// URL) the agent tunnels them to. None from older edges.
+	Databases []CatalogDatabase `json:"databases,omitempty"`
+	Gateway   string            `json:"gateway,omitempty"`
 	// Dropped is set by a client that cleaned the catalog up: what it
 	// wouldn't take from the server, to warn about. Never sent.
 	Dropped []string `json:"-"`
@@ -92,6 +96,18 @@ type CatalogService struct {
 	Header  string       `json:"header"` // the service's own auth header, besides Authorization
 	EnvVars []string     `json:"envVars"`
 	BaseURL core.BaseURL `json:"baseUrl,omitzero"`
+}
+
+// CatalogDatabase is a database a token may reach: the agent listens on
+// a loopback port for it, tunnels each connection to the gateway as a
+// CONNECT to <ID>.db.keystub, and points Variable at the port. The
+// gateway signs in; the box never gets the password.
+type CatalogDatabase struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Protocol string `json:"protocol"` // postgres, mysql, mongodb, redis
+	Variable string `json:"variable"` // e.g. DATABASE_URL
+	Database string `json:"database,omitempty"`
 }
 
 // Service turns a catalog entry back into a core.Service, as far as an

@@ -28,6 +28,20 @@ type agentInfo struct {
 	// Services are the IDs the agent decrypts, kept up to date as its
 	// catalog refreshes.
 	Services []string `json:"services"`
+	// Databases maps each database's variable to the agent's loopback URL
+	// for it, set once at start.
+	Databases map[string]string `json:"databases,omitempty"`
+}
+
+func databaseVars(dbs []agent.LocalDatabase) map[string]string {
+	if len(dbs) == 0 {
+		return nil
+	}
+	m := map[string]string{}
+	for _, d := range dbs {
+		m[d.Variable] = d.URL
+	}
+	return m
 }
 
 func serviceIDs(c proxy.CatalogResponse) []string {
@@ -132,7 +146,7 @@ func agentCmd(args []string) error {
 	}
 	defer a.Close()
 	mu.Lock()
-	info = agentInfo{ProxyAddr: a.Addr, Remote: u.String(), CAPath: a.CAPath, BundlePath: a.BundlePath, PID: os.Getpid()}
+	info = agentInfo{ProxyAddr: a.Addr, Remote: u.String(), CAPath: a.CAPath, BundlePath: a.BundlePath, PID: os.Getpid(), Databases: databaseVars(a.Databases)}
 	mu.Unlock()
 	if err := write(a.Catalog); err != nil {
 		return err
@@ -144,6 +158,9 @@ func agentCmd(args []string) error {
 	names := make([]string, 0, len(a.Catalog.Services))
 	for _, s := range a.Catalog.Services {
 		names = append(names, s.Name)
+	}
+	for _, d := range a.Databases {
+		names = append(names, d.Name+" (database)")
 	}
 	fmt.Printf("Keystub agent is running, with no keys on this box.\n  Proxy:    %s\n  Edge:     %s\n  Services: %s\n\nRun a command through it:  keystub run --token sk-stub-… -- npm run dev\n",
 		a.Addr, u, strings.Join(names, ", "))

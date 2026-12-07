@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -70,11 +71,17 @@ type Agent struct {
 	// Ignored lists the hosts the edge named that the agent won't decrypt:
 	// not in the built-in catalog for that service, nor allowed on this box.
 	Ignored []string
+	// Databases are served on loopback ports, each tunnelled to the
+	// gateway. The list is the one at start: a database added later needs
+	// a new agent.
+	Databases []LocalDatabase
 
-	hosts  *hosts
-	srv    *http.Server
-	cancel context.CancelFunc
-	done   chan struct{}
+	hosts     *hosts
+	dbServers []*dbServer
+	token     atomic.Value // string: the latest token, for database tunnels
+	srv       *http.Server
+	cancel    context.CancelFunc
+	done      chan struct{}
 }
 
 // Start fetches the catalog and starts the proxy. It fails if the edge
@@ -140,6 +147,13 @@ func Start(ctx context.Context, cfg Config) (*Agent, error) {
 		hosts: h, srv: &http.Server{Handler: p, ReadHeaderTimeout: 15 * time.Second},
 		cancel: cancel, done: make(chan struct{}),
 	}
+	a.token.Store(cfg.Token)
+	a.Databases, a.dbServers, err = startDatabases(cat, func() string { return a.token.Load().(string) })
+	if err != nil {
+		cancel()
+		l.Close()
+		return nil, err
+	}
 	go func() { _ = a.srv.Serve(l) }()
 	go a.refresh(rctx, cfg)
 	return a, nil
@@ -160,6 +174,7 @@ func (a *Agent) refresh(ctx context.Context, cfg Config) {
 			if cfg.RefreshToken != nil {
 				if tok, err := cfg.RefreshToken(ctx); err == nil {
 					cfg.Token = tok
+					a.token.Store(tok)
 				} else if ctx.Err() == nil {
 					fmt.Fprintln(os.Stderr, "keystub: warning: couldn't renew the agent's token, keeping the last one:", err)
 				}
@@ -185,6 +200,9 @@ func (a *Agent) refresh(ctx context.Context, cfg Config) {
 func (a *Agent) Close() error {
 	a.cancel()
 	<-a.done
+	for _, s := range a.dbServers {
+		s.close()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return a.srv.Shutdown(ctx)
@@ -290,7 +308,7 @@ func clean(cat proxy.CatalogResponse) proxy.CatalogResponse {
 		out = append(out, c)
 	}
 	cat.Services = out
-	return cat
+	return cleanDatabases(cat)
 }
 
 var varName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

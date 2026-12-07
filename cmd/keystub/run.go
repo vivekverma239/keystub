@@ -327,7 +327,11 @@ func vars(o runOpts) (map[string]string, error) {
 		if !o.direct {
 			is = onlyDecrypted(is, ai)
 		}
-		return build(is, w, o.direct)
+		v, err := build(is, w, o.direct)
+		if err == nil && !o.direct && ai != nil {
+			addDatabases(v, ai.Databases)
+		}
+		return v, err
 	}
 	is, err := ensure(dir, *si, o.envID, o.name)
 	if err != nil {
@@ -455,7 +459,17 @@ func runWithAgent(o runOpts, path string, cmd []string) error {
 	if err != nil {
 		return err
 	}
+	addDatabases(v, databaseVars(a.Databases))
 	return runChild(path, cmd, runenv.Environ(v))
+}
+
+// addDatabases points each database's variable at the agent's loopback
+// port for it, replacing a value from the environment: the real
+// connection string must not reach the command.
+func addDatabases(v map[string]string, dbs map[string]string) {
+	for name, u := range dbs {
+		v[name] = u
+	}
 }
 
 // warnIgnored names the hosts the edge listed that the agent won't
