@@ -127,6 +127,13 @@ func publicDialer() *net.Dialer {
 	return &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Control: publicOnly}
 }
 
+// PublicDialer refuses loopback, private, link-local and similar
+// addresses, as BlockPrivate does.
+func PublicDialer() *net.Dialer { return publicDialer() }
+
+// IsPrivateRefusal is a dial PublicDialer refused.
+func IsPrivateRefusal(err error) bool { return errors.Is(err, errPrivate) }
+
 // New returns a proxy that swaps keys itself, with production transports.
 func New(dp DataPlane, c *ca.CA, l core.Sink) *Proxy {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}

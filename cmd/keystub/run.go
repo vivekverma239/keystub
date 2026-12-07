@@ -64,6 +64,7 @@ func (o runOpts) check() error {
 type issued struct {
 	token, name, env string
 	services         []svcVars
+	databases        []string // the token's database IDs
 }
 
 // svcVars is what `run` needs to know about a service.
@@ -77,6 +78,9 @@ func fromCatalog(token string, c proxy.CatalogResponse) issued {
 	is := issued{token: token, name: c.Token.Name, env: c.Token.Env}
 	for _, s := range c.Services {
 		is.services = append(is.services, svcVars{ID: s.ID, Name: s.Name, EnvVars: s.EnvVars, BaseURL: s.BaseURL})
+	}
+	for _, d := range c.Databases {
+		is.databases = append(is.databases, d.ID)
 	}
 	return is
 }
@@ -327,7 +331,11 @@ func vars(o runOpts) (map[string]string, error) {
 		if !o.direct {
 			is = onlyDecrypted(is, ai)
 		}
-		return build(is, w, o.direct)
+		v, err := build(is, w, o.direct)
+		if err == nil && !o.direct && ai != nil {
+			addDatabases(v, tokenDatabases(ai.Databases, is.databases))
+		}
+		return v, err
 	}
 	is, err := ensure(dir, *si, o.envID, o.name)
 	if err != nil {
@@ -455,7 +463,31 @@ func runWithAgent(o runOpts, path string, cmd []string) error {
 	if err != nil {
 		return err
 	}
+	addDatabases(v, agentDatabases(a.Databases))
 	return runChild(path, cmd, runenv.Environ(v))
+}
+
+// addDatabases points each database's variable at the agent's loopback
+// port for it, replacing a value from the environment: the real
+// connection string must not reach the command.
+func addDatabases(v map[string]string, dbs []agentDB) {
+	for _, d := range dbs {
+		v[d.Variable] = d.URL
+	}
+}
+
+// tokenDatabases keeps the running agent's databases that are the
+// command's token's too (ids). The agent tunnels with its own token:
+// without this, a command's narrower token would still reach the agent's
+// databases. onlyDecrypted does the same for services.
+func tokenDatabases(dbs []agentDB, ids []string) []agentDB {
+	var out []agentDB
+	for _, d := range dbs {
+		if slices.Contains(ids, d.ID) {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // warnIgnored names the hosts the edge listed that the agent won't

@@ -28,6 +28,25 @@ type agentInfo struct {
 	// Services are the IDs the agent decrypts, kept up to date as its
 	// catalog refreshes.
 	Services []string `json:"services"`
+	// Databases are the agent's loopback URLs, each with its database's ID
+	// and variable, set once at start. A command run with another token
+	// gets only those of its own token's databases.
+	Databases []agentDB `json:"databaseVars,omitempty"`
+}
+
+// agentDB is a database the running agent serves on a loopback port.
+type agentDB struct {
+	ID       string `json:"id"`
+	Variable string `json:"variable"`
+	URL      string `json:"url"`
+}
+
+func agentDatabases(dbs []agent.LocalDatabase) []agentDB {
+	var out []agentDB
+	for _, d := range dbs {
+		out = append(out, agentDB{ID: d.ID, Variable: d.Variable, URL: d.URL})
+	}
+	return out
 }
 
 func serviceIDs(c proxy.CatalogResponse) []string {
@@ -132,7 +151,7 @@ func agentCmd(args []string) error {
 	}
 	defer a.Close()
 	mu.Lock()
-	info = agentInfo{ProxyAddr: a.Addr, Remote: u.String(), CAPath: a.CAPath, BundlePath: a.BundlePath, PID: os.Getpid()}
+	info = agentInfo{ProxyAddr: a.Addr, Remote: u.String(), CAPath: a.CAPath, BundlePath: a.BundlePath, PID: os.Getpid(), Databases: agentDatabases(a.Databases)}
 	mu.Unlock()
 	if err := write(a.Catalog); err != nil {
 		return err
@@ -144,6 +163,9 @@ func agentCmd(args []string) error {
 	names := make([]string, 0, len(a.Catalog.Services))
 	for _, s := range a.Catalog.Services {
 		names = append(names, s.Name)
+	}
+	for _, d := range a.Databases {
+		names = append(names, d.Name+" (database)")
 	}
 	fmt.Printf("Keystub agent is running, with no keys on this box.\n  Proxy:    %s\n  Edge:     %s\n  Services: %s\n\nRun a command through it:  keystub run --token sk-stub-… -- npm run dev\n",
 		a.Addr, u, strings.Join(names, ", "))

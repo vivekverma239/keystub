@@ -114,6 +114,19 @@ func TestLocalPrefersTheRightThing(t *testing.T) {
 	}
 }
 
+func TestOnlyTheTokensDatabasesAreSet(t *testing.T) {
+	ai := []agentDB{{ID: "main", Variable: "DATABASE_URL", URL: "postgres://keystub@127.0.0.1:1/app?sslmode=disable"}, {ID: "cache", Variable: "REDIS_URL", URL: "redis://127.0.0.1:2"}}
+	is := fromCatalog(tok, proxy.CatalogResponse{Databases: []proxy.CatalogDatabase{{ID: "cache", Variable: "REDIS_URL"}}})
+	v := map[string]string{"DATABASE_URL": "postgres://real:secret@db/app"}
+	addDatabases(v, tokenDatabases(ai, is.databases))
+	if v["REDIS_URL"] != "redis://127.0.0.1:2" || v["DATABASE_URL"] != "postgres://real:secret@db/app" {
+		t.Fatalf("set %v", v)
+	}
+	if got := tokenDatabases(ai, nil); len(got) != 0 {
+		t.Fatalf("a token with no databases got %+v", got)
+	}
+}
+
 func TestOnlyDecryptedServicesGetTheToken(t *testing.T) {
 	is := issued{token: tok, services: []svcVars{{ID: "openai", Name: "OpenAI", EnvVars: []string{"OPENAI_API_KEY"}}, {ID: "github", Name: "GitHub", EnvVars: []string{"GH_TOKEN"}}}}
 	got := onlyDecrypted(is, &agentInfo{Services: []string{"openai"}})

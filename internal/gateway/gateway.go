@@ -46,6 +46,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vivekverma239/keystub/internal/agent"
@@ -125,6 +126,9 @@ type Gateway struct {
 	pending    map[string]*session                // by token hash: checks in flight
 	cas        *lru[*caEntry]                     // by account ID
 	open       map[string]map[*trackedConn]string // token hash → open connections → token
+	dbOpen     map[dbTunnel]map[net.Conn]string   // open database tunnels → token
+	dbPending  atomic.Int64                       // bytes of statements waiting for the edge, all connections
+	dbBudget   int64                              // dbPending's bound
 	srv        *http.Server
 	stop       chan struct{}
 	stopOnce   sync.Once
@@ -165,6 +169,7 @@ func New(cfg Config) (*Gateway, error) {
 		sessions: newLRU[*session](cfg.MaxTokens), refusals: newLRU[*session](cfg.MaxTokens),
 		cas:     newLRU[*caEntry](cfg.MaxAccounts),
 		pending: map[string]*session{}, open: map[string]map[*trackedConn]string{}, stop: make(chan struct{}),
+		dbOpen: map[dbTunnel]map[net.Conn]string{}, dbBudget: dbLogBudget,
 	}, nil
 }
 
@@ -222,6 +227,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Only a host name or an IP address is matched against the catalog,
 		// signed into a certificate or put in an edge path.
 		fail(w, http.StatusBadRequest, "keystub: bad CONNECT target")
+		return
+	}
+	if id, ok := dbID(host); ok {
+		g.serveDB(w, r, s, token, id)
 		return
 	}
 	if !slices.Contains(g.cfg.TunnelPorts, port) {
@@ -486,9 +495,17 @@ func (g *Gateway) fetchCA(ctx context.Context, account, token string) (*ca.CA, e
 // answering) is an edge problem, so it closes no tunnels and isn't
 // remembered. The answer, which may hold a CA key, is wiped once read.
 func (g *Gateway) call(ctx context.Context, route, token string, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(g.cfg.Edge.String(), "/")+route, nil)
+	return g.callBody(ctx, route, token, nil, out)
+}
+
+// callBody is call with a JSON request body (nil for none).
+func (g *Gateway) callBody(ctx context.Context, route, token string, body io.Reader, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(g.cfg.Edge.String(), "/")+route, body)
 	if err != nil {
 		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set(KeyHeader, g.cfg.Key)
 	req.Header.Set(proxy.TokenHeader, token)
@@ -497,10 +514,23 @@ func (g *Gateway) call(ctx context.Context, route, token string, out any) error 
 		return fmt.Errorf("POST %s: can't reach the edge", route)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	defer clear(body)
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	defer clear(answer)
 	if err != nil {
 		return fmt.Errorf("POST %s: %w", route, err)
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+		var e struct {
+			Error struct {
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(answer, &e)
+		if e.Error.Type == "keystub" && e.Error.Code == "database_refused" {
+			return &dbRefused{msg: printable(strings.TrimPrefix(e.Error.Message, "keystub: "))}
+		}
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		var e struct {
@@ -510,7 +540,7 @@ func (g *Gateway) call(ctx context.Context, route, token string, out any) error 
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		_ = json.Unmarshal(body, &e)
+		_ = json.Unmarshal(answer, &e)
 		switch {
 		case e.Error.Type == "keystub" && e.Error.Code == "token_refused":
 			msg := strings.TrimPrefix(e.Error.Message, "keystub: ")
@@ -526,7 +556,7 @@ func (g *Gateway) call(ctx context.Context, route, token string, out any) error 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("POST %s: %s", route, printable(resp.Status))
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	if err := json.Unmarshal(answer, out); err != nil {
 		return fmt.Errorf("POST %s: the edge's answer isn't valid", route)
 	}
 	return nil
@@ -637,6 +667,25 @@ func (g *Gateway) recheckOnce() {
 		go func() {
 			defer func() { <-sem; wg.Done() }()
 			g.recheckToken(key, tok)
+		}()
+	}
+	wg.Wait()
+	// Then each database with tunnels open: still the token's to use?
+	g.mu.Lock()
+	dbs := map[dbTunnel]string{}
+	for k, m := range g.dbOpen {
+		for _, tok := range m {
+			dbs[k] = tok
+			break
+		}
+	}
+	g.mu.Unlock()
+	for k, tok := range dbs {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			g.recheckDB(k, tok)
 		}()
 	}
 	wg.Wait()

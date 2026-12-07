@@ -103,6 +103,8 @@ type fakeEdge struct {
 	paths    []string
 	checks   atomic.Int32
 	caCalls  atomic.Int32
+	dbs      map[string]string // database ID → its real postgres:// URL
+	dbLogs   []map[string]any  // POST /gateway/db/log bodies
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -209,6 +211,25 @@ func (e *fakeEdge) serve(w http.ResponseWriter, r *http.Request) {
 			c = expiredCA(e.t)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"accountId": named, "certificate": c.certPEM, "key": c.keyB64})
+	case "/gateway/db", "/gateway/db/log":
+		if !ok || e.revoked[tok] {
+			refuse(w, http.StatusUnauthorized, "token_refused", "this request has no valid proxy token")
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		id, _ := body["database"].(string)
+		u, linked := e.dbs[id]
+		if !linked {
+			refuse(w, http.StatusForbidden, "database_refused", "this token's environment has no database "+id)
+			return
+		}
+		if r.URL.Path == "/gateway/db/log" {
+			e.dbLogs = append(e.dbLogs, body)
+			_, _ = io.WriteString(w, "{}")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"accountId": account, "database": map[string]string{"protocol": "postgres", "url": u}})
 	default:
 		refuse(w, http.StatusNotFound, "", "no such route")
 	}
