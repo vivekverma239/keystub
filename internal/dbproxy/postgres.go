@@ -132,7 +132,7 @@ func servePostgres(ctx context.Context, client net.Conn, t Target, c Config) err
 				return err
 			}
 		default:
-			pgFatal(client, "0A000", "keystub: unsupported frontend protocol")
+			pgFatal(client, "0A000", fmt.Sprintf("keystub: unsupported frontend protocol %d.%d: Keystub speaks protocol 3.0 only", code>>16, code&0xffff))
 			return ErrProtocol
 		}
 		break
@@ -200,14 +200,26 @@ func pgConnect(ctx context.Context, pt pgTarget, params [][2]string, c Config) (
 	body := binary.BigEndian.AppendUint32(nil, pgProtocol3)
 	add := func(k, v string) { body = append(append(append(append(body, k...), 0), v...), 0) }
 	add("user", pt.user)
-	if pt.database != "" {
-		add("database", pt.database)
+	database := pt.database
+	if database == "" {
+		// The connection string names none: the one the client asked for.
+		for _, kv := range params {
+			if kv[0] == "database" {
+				database = kv[1]
+			}
+		}
+	}
+	if database != "" {
+		add("database", database)
 	}
 	options := pt.options
 	for _, kv := range params {
-		switch kv[0] {
-		case "user", "database", "replication":
-		case "options":
+		switch {
+		case kv[0] == "user", kv[0] == "database", kv[0] == "replication":
+		case strings.HasPrefix(kv[0], "_pq_."):
+			// Protocol extensions the client asked for: Keystub's own
+			// connection doesn't take part in them.
+		case kv[0] == "options":
 			options = strings.TrimSpace(options + " " + kv[1])
 		default:
 			add(kv[0], kv[1])
@@ -233,6 +245,10 @@ func pgConnect(ctx context.Context, pt pgTarget, params [][2]string, c Config) (
 			return nil, nil, &pgServerError{raw: raw, msg: pgErrorText(msg)}
 		case 'N':
 			continue // a notice before sign-in
+		case 'v':
+			// NegotiateProtocolVersion: the server doesn't know a minor
+			// version or _pq_ option; 3.0 with none is what we sent.
+			continue
 		case 'R':
 		default:
 			return nil, nil, fmt.Errorf("%w: unexpected message %q during sign-in", ErrProtocol, typ)
@@ -246,8 +262,10 @@ func pgConnect(ctx context.Context, pt pgTarget, params [][2]string, c Config) (
 			ok = true
 			return conn, r, nil
 		case 3: // cleartext
-			if !isTLS(conn) {
-				return nil, nil, errors.New("the database asks for the password in clear text over an unencrypted connection; use sslmode=require or stronger")
+			// Only to a server whose certificate was checked: without that,
+			// anyone on the path could pose as the database and read it.
+			if !isTLS(conn) || (pt.tls != tlsVerifyCA && pt.tls != tlsVerifyFull) {
+				return nil, nil, errClearText
 			}
 			err = pgSend(conn, 'p', append([]byte(pt.password), 0))
 		case 5: // MD5
@@ -287,6 +305,8 @@ func pgConnect(ctx context.Context, pt pgTarget, params [][2]string, c Config) (
 		}
 	}
 }
+
+var errClearText = errors.New("the database asks for the password in clear text; use sslmode=verify-full so Keystub can check it's the real server")
 
 func pgDial(ctx context.Context, pt pgTarget, c Config) (net.Conn, error) {
 	conn, err := c.Dial(ctx, "tcp", net.JoinHostPort(pt.host, pt.port))

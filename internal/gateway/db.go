@@ -71,6 +71,9 @@ func (g *Gateway) serveDB(w http.ResponseWriter, r *http.Request, s *session, to
 	if err != nil {
 		return
 	}
+	// Filed, so the recheck closes it once the database isn't the token's.
+	untrack := g.trackDB(tokenKey(token), id, token, conn)
+	defer untrack()
 	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		conn.Close()
 		return
@@ -107,6 +110,53 @@ func (g *Gateway) dbTarget(ctx context.Context, token, id, account string) (dbpr
 	return out.Database, nil
 }
 
+// dbTunnel is a database of a token, for the recheck.
+type dbTunnel struct{ key, id string }
+
+// trackDB files an open database tunnel; the returned func unfiles it.
+func (g *Gateway) trackDB(key, id, token string, conn net.Conn) func() {
+	k := dbTunnel{key, id}
+	g.mu.Lock()
+	if g.dbOpen[k] == nil {
+		g.dbOpen[k] = map[net.Conn]string{}
+	}
+	g.dbOpen[k][conn] = token
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		delete(g.dbOpen[k], conn)
+		if len(g.dbOpen[k]) == 0 {
+			delete(g.dbOpen, k)
+		}
+		g.mu.Unlock()
+	}
+}
+
+// recheckDB asks the edge for the database again, as a new tunnel would,
+// and closes the open tunnels to it if the edge now refuses the token or
+// the database (unlinked, a limit reached). An edge that can't be reached
+// closes nothing, as for tokens.
+func (g *Gateway) recheckDB(k dbTunnel, token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var out dbAnswer
+	err := g.callJSON(ctx, "/gateway/db", token, map[string]string{"database": k.id}, &out)
+	var no *refused
+	var off *dbRefused
+	if !errors.As(err, &no) && !errors.As(err, &off) {
+		return
+	}
+	g.mu.Lock()
+	var conns []net.Conn
+	for c := range g.dbOpen[k] {
+		conns = append(conns, c)
+	}
+	g.mu.Unlock()
+	for _, c := range conns {
+		c.Close()
+	}
+}
+
 // readConn reads first what the HTTP server had buffered.
 type readConn struct {
 	net.Conn
@@ -132,6 +182,11 @@ const (
 	// dbLogMax bounds statements waiting for the edge; past it they are
 	// counted, and the count is logged instead.
 	dbLogMax = 5000
+	// dbLogBytes bounds a batch's encoded statements.
+	dbLogBytes = 900 << 10
+	// dbLogBudget bounds the text of statements waiting for the edge
+	// across all connections; past it they are counted as dropped.
+	dbLogBudget = 64 << 20
 )
 
 type dbLog struct {
@@ -152,9 +207,16 @@ func (g *Gateway) newDBLog(token, id string) *dbLog {
 	return l
 }
 
+// dbSize is what a waiting statement counts against the gateway's budget.
+func dbSize(s dbproxy.Statement) int64 { return int64(len(s.Text) + len(s.Kind)) }
+
 func (l *dbLog) add(s dbproxy.Statement) {
+	size := dbSize(s)
 	l.mu.Lock()
 	if len(l.pending) >= dbLogMax {
+		l.dropped++
+	} else if l.g.dbPending.Add(size) > l.g.dbBudget {
+		l.g.dbPending.Add(-size)
 		l.dropped++
 	} else {
 		l.pending = append(l.pending, s)
@@ -192,8 +254,23 @@ func (l *dbLog) run() {
 // the database connection.
 func (l *dbLog) flush() bool {
 	l.mu.Lock()
-	n := min(len(l.pending), dbLogBatch)
+	// At most dbLogBatch statements and dbLogBytes of JSON: an 8 KB
+	// statement full of escaped characters encodes to far more.
+	n, size := 0, 0
+	for n < min(len(l.pending), dbLogBatch) {
+		b, _ := json.Marshal(l.pending[n])
+		if n > 0 && size+len(b) > dbLogBytes {
+			break
+		}
+		size += len(b)
+		n++
+	}
 	batch := l.pending[:n:n]
+	var taken int64
+	for _, s := range batch {
+		taken += dbSize(s)
+	}
+	l.g.dbPending.Add(-taken)
 	l.pending = l.pending[n:]
 	if len(l.pending) == 0 {
 		l.pending = nil
@@ -213,6 +290,10 @@ func (l *dbLog) flush() bool {
 	}
 	if err := l.g.callJSON(ctx, "/gateway/db/log", l.token, body, &struct{}{}); err != nil {
 		l.g.cfg.ErrorLog.Printf("keystub gateway: database %s: %d statements not logged: %v", l.id, n, err)
+		// Counted, so the next batch that goes through says so.
+		l.mu.Lock()
+		l.dropped += dropped + n
+		l.mu.Unlock()
 	}
 	return more
 }

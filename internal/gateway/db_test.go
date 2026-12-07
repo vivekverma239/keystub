@@ -3,12 +3,15 @@ package gateway
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/vivekverma239/keystub/internal/dbproxy"
 )
 
 func TestDatabaseNotLinkedIsRefused(t *testing.T) {
@@ -123,5 +126,73 @@ func readUntil(t *testing.T, r *bufio.Reader, want byte) {
 		if hdr[0] == want {
 			return
 		}
+	}
+}
+
+// TestDatabaseUnlinkClosesTunnel: the recheck asks the edge for an open
+// tunnel's database again, and closes the tunnel once it's unlinked.
+func TestDatabaseUnlinkClosesTunnel(t *testing.T) {
+	e := newFakeEdge(t)
+	tok := e.addToken("acct_a")
+	e.dbs = map[string]string{"main": "postgres://app:secret@127.0.0.1:1/main", "other": "postgres://app:secret@127.0.0.1:1/other"}
+	g, addr := startGateway(t, e, func(g *Gateway) { g.blockPrivate = false })
+	resp, c, br := connectRaw(t, addr, "main.db.keystub:5432", basic(tok))
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+	// Still linked: the recheck leaves it open.
+	g.recheckOnce()
+	g.mu.Lock()
+	n := len(g.dbOpen[dbTunnel{tokenKey(tok), "main"}])
+	g.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d tunnels filed, want 1", n)
+	}
+
+	e.mu.Lock()
+	delete(e.dbs, "main")
+	e.mu.Unlock()
+	g.recheckOnce()
+	if _, err := br.ReadByte(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the tunnel stayed open: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		g.mu.Lock()
+		n := len(g.dbOpen)
+		g.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the closed tunnel is still filed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestDatabaseLogBudget(t *testing.T) {
+	e := newFakeEdge(t)
+	tok := e.addToken("acct_a")
+	g, _ := startGateway(t, e, func(g *Gateway) { g.dbBudget = 100 })
+	l := &dbLog{g: g, token: tok, id: "main", wake: make(chan struct{}, 1)} // not running: nothing is sent
+	a := &dbLog{g: g, token: tok, id: "other", wake: make(chan struct{}, 1)}
+	st := func(n int) dbproxy.Statement { return dbproxy.Statement{Kind: "query", Text: strings.Repeat("x", n)} }
+	l.add(st(60))
+	a.add(st(30)) // 95 of 100, across both connections
+	a.add(st(10)) // past it
+	l.add(st(1))  // 101: past it too
+	if len(l.pending) != 1 || len(a.pending) != 1 || a.dropped != 1 || l.dropped != 1 {
+		t.Fatalf("pending %d/%d, dropped %d/%d", len(l.pending), len(a.pending), l.dropped, a.dropped)
+	}
+	l.flush() // takes its statement off the budget
+	if got := g.dbPending.Load(); got != 35 {
+		t.Fatalf("budget used %d, want 35", got)
+	}
+	a.add(st(50))
+	if len(a.pending) != 2 {
+		t.Fatalf("pending %d after room was made", len(a.pending))
 	}
 }

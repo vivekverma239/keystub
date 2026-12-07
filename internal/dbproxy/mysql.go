@@ -84,6 +84,10 @@ const (
 type myTarget struct {
 	host, port, user, password, database string
 	tls                                  tlsMode
+	// getPublicKey (get-server-public-key=true or
+	// allowPublicKeyRetrieval=true) lets caching_sha2_password's full
+	// authentication without TLS fetch the server's RSA key unverified.
+	getPublicKey bool
 }
 
 // parseMySQLURL reads mysql://user:pass@host:port/db?ssl-mode=….
@@ -130,6 +134,11 @@ func parseMySQLURL(raw string) (myTarget, error) {
 		t.tls = tlsVerifyFull
 	default:
 		return myTarget{}, fmt.Errorf("dbproxy: %s %q isn't one Keystub knows", name, mode)
+	}
+	for _, k := range []string{"get-server-public-key", "allowPublicKeyRetrieval"} {
+		if strings.EqualFold(q.Get(k), "true") {
+			t.getPublicKey = true
+		}
 	}
 	return t, nil
 }
@@ -326,6 +335,7 @@ func mySignIn(ctx context.Context, conn net.Conn, r *bufio.Reader, g myGreeting,
 	}
 
 	plugin, scramble := g.plugin, g.scramble
+	askedKey := false
 	if plugin != myNativePlugin && plugin != myCachingPlugin {
 		plugin = myCachingPlugin // the server will ask to switch
 	}
@@ -382,12 +392,24 @@ func mySignIn(ctx context.Context, conn net.Conn, r *bufio.Reader, g myGreeting,
 			switch {
 			case len(body) == 2 && body[1] == 3: // fast auth worked; OK follows
 			case len(body) == 2 && body[1] == 4: // full authentication
-				if isTLS(conn) {
+				// The password itself only to a server whose certificate
+				// was checked; without TLS, encrypted to its RSA key if the
+				// connection string allows fetching it.
+				switch {
+				case isTLS(conn) && (mt.tls == tlsVerifyCA || mt.tls == tlsVerifyFull):
 					err = myWrite(conn, next, append([]byte(mt.password), 0))
-				} else {
+				case isTLS(conn):
+					return mySession{}, errMyFullAuthTLS
+				case mt.getPublicKey:
+					askedKey = true
 					err = myWrite(conn, next, []byte{2}) // ask for the public key
+				default:
+					return mySession{}, errMyFullAuth
 				}
 			default: // the public key
+				if !askedKey {
+					return mySession{}, ErrProtocol
+				}
 				var enc []byte
 				if enc, err = myEncryptPassword(body[1:], mt.password, scramble); err == nil {
 					err = myWrite(conn, next, enc)
@@ -401,6 +423,11 @@ func mySignIn(ctx context.Context, conn net.Conn, r *bufio.Reader, g myGreeting,
 		}
 	}
 }
+
+var (
+	errMyFullAuthTLS = errors.New("the database asks for the password itself (caching_sha2_password full authentication) and its certificate isn't checked; use ssl-mode=VERIFY_IDENTITY so Keystub can check it's the real server")
+	errMyFullAuth    = errors.New("the database asks for the password itself (caching_sha2_password full authentication) without TLS; use ssl-mode=VERIFY_IDENTITY so Keystub can check it's the real server, or add get-server-public-key=true (or allowPublicKeyRetrieval=true) to encrypt it to the server's RSA key")
+)
 
 // myScramble answers a plugin's challenge with the password.
 func myScramble(plugin, password string, scramble []byte) []byte {

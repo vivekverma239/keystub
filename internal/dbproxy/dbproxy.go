@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"time"
 	"unicode/utf8"
 )
@@ -118,7 +119,18 @@ func Serve(ctx context.Context, client net.Conn, t Target, c Config) error {
 }
 
 func (c Config) log(kind, text string) {
-	c.Log(Statement{At: c.Now().UTC(), Kind: kind, Text: Clip(text)})
+	c.Log(Statement{At: c.Now().UTC(), Kind: kind, Text: Clip(Redact(text))})
+}
+
+// passwords finds a password literal in a statement: PASSWORD '…' (and
+// = '…'), IDENTIFIED BY '…' (and WITH plugin BY '…'), and MongoDB's
+// "pwd":"…".
+var passwords = regexp.MustCompile(`(?i)(\bpassword\s*(?:=\s*)?|\bidentified\s+(?:with\s+\S+\s+)?by\s+|"pwd"\s*:\s*)('(?:[^']|'')*'|"(?:[^"\\]|\\.)*")`)
+
+// Redact replaces password literals with '…', so the statement log never
+// holds one. Other literals are kept: the log is for seeing what ran.
+func Redact(text string) string {
+	return passwords.ReplaceAllString(text, `${1}'…'`)
 }
 
 // Clip cuts s to MaxText bytes, on a rune boundary, marking the cut.

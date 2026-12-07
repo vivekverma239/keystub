@@ -28,20 +28,25 @@ type agentInfo struct {
 	// Services are the IDs the agent decrypts, kept up to date as its
 	// catalog refreshes.
 	Services []string `json:"services"`
-	// Databases maps each database's variable to the agent's loopback URL
-	// for it, set once at start.
-	Databases map[string]string `json:"databases,omitempty"`
+	// Databases are the agent's loopback URLs, each with its database's ID
+	// and variable, set once at start. A command run with another token
+	// gets only those of its own token's databases.
+	Databases []agentDB `json:"databaseVars,omitempty"`
 }
 
-func databaseVars(dbs []agent.LocalDatabase) map[string]string {
-	if len(dbs) == 0 {
-		return nil
-	}
-	m := map[string]string{}
+// agentDB is a database the running agent serves on a loopback port.
+type agentDB struct {
+	ID       string `json:"id"`
+	Variable string `json:"variable"`
+	URL      string `json:"url"`
+}
+
+func agentDatabases(dbs []agent.LocalDatabase) []agentDB {
+	var out []agentDB
 	for _, d := range dbs {
-		m[d.Variable] = d.URL
+		out = append(out, agentDB{ID: d.ID, Variable: d.Variable, URL: d.URL})
 	}
-	return m
+	return out
 }
 
 func serviceIDs(c proxy.CatalogResponse) []string {
@@ -146,7 +151,7 @@ func agentCmd(args []string) error {
 	}
 	defer a.Close()
 	mu.Lock()
-	info = agentInfo{ProxyAddr: a.Addr, Remote: u.String(), CAPath: a.CAPath, BundlePath: a.BundlePath, PID: os.Getpid(), Databases: databaseVars(a.Databases)}
+	info = agentInfo{ProxyAddr: a.Addr, Remote: u.String(), CAPath: a.CAPath, BundlePath: a.BundlePath, PID: os.Getpid(), Databases: agentDatabases(a.Databases)}
 	mu.Unlock()
 	if err := write(a.Catalog); err != nil {
 		return err

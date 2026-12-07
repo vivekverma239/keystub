@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,6 +28,11 @@ const (
 	// rdMaxKept bounds an argument read whole: a command's name, and the
 	// arguments of the commands that may be refused (AUTH, HELLO, …).
 	rdMaxKept = 64 << 10
+	// rdMaxRefusable bounds a command read whole to decide whether to
+	// refuse it (AUTH, HELLO, MIGRATE, RESET): its arguments and its bytes
+	// in all. Past either the connection is closed.
+	rdMaxRefusableArgs  = 64
+	rdMaxRefusableBytes = 64 << 10
 )
 
 // rdTarget is a parsed redis:// or rediss:// connection string.
@@ -119,7 +125,7 @@ func serveRedis(ctx context.Context, client net.Conn, t Target, c Config) error 
 	}
 	defer up.Close()
 
-	p := &rdProxy{c: c, cr: cr, uw: bufio.NewWriterSize(up, 32<<10), cw: cw}
+	p := &rdProxy{c: c, client: client, cr: cr, uw: bufio.NewWriterSize(up, 32<<10), cw: cw}
 	p.cond = sync.NewCond(&p.mu)
 	done := make(chan struct{}, 2)
 	go func() {
@@ -186,10 +192,11 @@ func rdSignIn(conn net.Conn, r *bufio.Reader, rt rdTarget) error {
 
 // rdProxy is one client connection, signed in.
 type rdProxy struct {
-	c  Config
-	cr *bufio.Reader // the client's commands
-	uw *bufio.Writer // to the database
-	cw *bufio.Writer // to the client
+	c      Config
+	client net.Conn
+	cr     *bufio.Reader // the client's commands
+	uw     *bufio.Writer // to the database
+	cw     *bufio.Writer // to the client
 
 	// writeMu is held while a reply, or a refusal, is written to cw.
 	writeMu sync.Mutex
@@ -199,6 +206,7 @@ type rdProxy struct {
 	waiting int  // commands sent whose replies haven't come back
 	push    bool // pub/sub, MONITOR or CLIENT REPLY: replies aren't counted
 	closed  bool // the database's side is done
+	gone    bool // the client closed while a refusal waited
 }
 
 // relayClient passes the client's commands to the database, logging each
@@ -245,13 +253,18 @@ func (p *rdProxy) multibulk() error {
 	}
 	lname := strings.ToLower(name)
 	if rdMayRefuse[lname] {
-		args := []string{name}
+		// Read whole, so bounded: no one signs in with 64 arguments.
+		if n > rdMaxRefusableArgs {
+			return fmt.Errorf("%w: %s with %d arguments; closed the connection", ErrProtocol, lname, n)
+		}
+		args, total := []string{name}, len(name)
 		for i := 1; i < n; i++ {
-			a, err := p.readBulk(rdMaxKept)
+			a, err := p.readBulk(rdMaxRefusableBytes - total)
 			if err != nil {
 				return err
 			}
 			args = append(args, a)
+			total += len(a)
 		}
 		p.c.log("command", rdLogText(rdElide(args), false))
 		if why := rdRefusal(args); why != "" {
@@ -320,6 +333,12 @@ func (p *rdProxy) inline() error {
 	if err != nil {
 		return err
 	}
+	if bytes.ContainsAny(line, "'\"\\") {
+		// Redis unquotes these ("AUTH" u p is AUTH): rather than read them
+		// as it would, they aren't passed on.
+		p.c.log("command", "(an inline command with quotes, refused)")
+		return p.refuse("quoted inline commands aren't supported; use RESP")
+	}
 	args := strings.Fields(string(line))
 	if len(args) == 0 {
 		return nil // Redis ignores empty lines
@@ -371,12 +390,23 @@ func (p *rdProxy) refuse(why string) error {
 		return err
 	}
 	p.mu.Lock()
-	for p.waiting > 0 && !p.push && !p.closed {
-		p.cond.Wait()
+	if p.waiting > 0 && !p.push && !p.closed {
+		// A reply may be long coming (BLPOP k 0): meanwhile, watch for the
+		// client going away, so the wait ends with it.
+		p.mu.Unlock()
+		stop := p.watchClient()
+		p.mu.Lock()
+		for p.waiting > 0 && !p.push && !p.closed && !p.gone {
+			p.cond.Wait()
+		}
+		p.mu.Unlock()
+		stop()
+		p.mu.Lock()
 	}
-	push, closed := p.push, p.closed
+	push, closed, gone := p.push, p.closed, p.gone
 	p.mu.Unlock()
-	if closed {
+	if closed || gone {
+		// Not io.EOF: the connection is closed both ways, not half.
 		return net.ErrClosed
 	}
 	if push {
@@ -388,6 +418,41 @@ func (p *rdProxy) refuse(why string) error {
 		return err
 	}
 	return p.cw.Flush()
+}
+
+// watchClient reads ahead of the client, while relayClient waits in
+// refuse, to see it close: then gone is set. stop ends the watch (the read
+// is cut short by a deadline); what was read stays in cr. A client that
+// sends more than cr holds meanwhile counts as gone too.
+func (p *rdProxy) watchClient() (stop func()) {
+	done := make(chan struct{})
+	var stopping atomic.Bool
+	go func() {
+		defer close(done)
+		for {
+			_, err := p.cr.Peek(p.cr.Buffered() + 1)
+			if err == nil {
+				continue
+			}
+			if stopping.Load() {
+				return
+			}
+			p.mu.Lock()
+			p.gone = true
+			p.cond.Broadcast()
+			p.mu.Unlock()
+			return
+		}
+	}()
+	return func() {
+		stopping.Store(true)
+		if p.client.SetReadDeadline(time.Unix(1, 0)) != nil {
+			// No deadlines: the read can only end with the connection.
+			p.client.Close()
+		}
+		<-done
+		_ = p.client.SetReadDeadline(time.Time{})
+	}
 }
 
 // protocolError answers a malformed command, as Redis does, and ends the
@@ -411,7 +476,8 @@ func (p *rdProxy) readBulk(max int) (string, error) {
 		return "", p.protocolError("invalid bulk length")
 	}
 	if size > max {
-		return "", p.protocolError("argument too long for this command")
+		// Only commands read whole get here: closed, not answered.
+		return "", fmt.Errorf("%w: an argument too long for a command read whole; closed the connection", ErrProtocol)
 	}
 	buf := make([]byte, size+2)
 	if _, err := io.ReadFull(p.cr, buf); err != nil {

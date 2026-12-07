@@ -46,6 +46,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vivekverma239/keystub/internal/agent"
@@ -125,6 +126,9 @@ type Gateway struct {
 	pending    map[string]*session                // by token hash: checks in flight
 	cas        *lru[*caEntry]                     // by account ID
 	open       map[string]map[*trackedConn]string // token hash → open connections → token
+	dbOpen     map[dbTunnel]map[net.Conn]string   // open database tunnels → token
+	dbPending  atomic.Int64                       // bytes of statements waiting for the edge, all connections
+	dbBudget   int64                              // dbPending's bound
 	srv        *http.Server
 	stop       chan struct{}
 	stopOnce   sync.Once
@@ -165,6 +169,7 @@ func New(cfg Config) (*Gateway, error) {
 		sessions: newLRU[*session](cfg.MaxTokens), refusals: newLRU[*session](cfg.MaxTokens),
 		cas:     newLRU[*caEntry](cfg.MaxAccounts),
 		pending: map[string]*session{}, open: map[string]map[*trackedConn]string{}, stop: make(chan struct{}),
+		dbOpen: map[dbTunnel]map[net.Conn]string{}, dbBudget: dbLogBudget,
 	}, nil
 }
 
@@ -662,6 +667,25 @@ func (g *Gateway) recheckOnce() {
 		go func() {
 			defer func() { <-sem; wg.Done() }()
 			g.recheckToken(key, tok)
+		}()
+	}
+	wg.Wait()
+	// Then each database with tunnels open: still the token's to use?
+	g.mu.Lock()
+	dbs := map[dbTunnel]string{}
+	for k, m := range g.dbOpen {
+		for _, tok := range m {
+			dbs[k] = tok
+			break
+		}
+	}
+	g.mu.Unlock()
+	for k, tok := range dbs {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			g.recheckDB(k, tok)
 		}()
 	}
 	wg.Wait()

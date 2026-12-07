@@ -33,6 +33,11 @@ func TestParseMySQLURL(t *testing.T) {
 			t.Errorf("%s: %v %v", q, mt.tls, err)
 		}
 	}
+	for q, want := range map[string]bool{"": false, "get-server-public-key=true": true, "allowPublicKeyRetrieval=true": true, "get-server-public-key=false": false} {
+		if mt, _ := parseMySQLURL("mysql://u:p@h/d?" + q); mt.getPublicKey != want {
+			t.Errorf("%s: getPublicKey %v", q, mt.getPublicKey)
+		}
+	}
 	for _, bad := range []string{"postgres://u@h/d", "mysql://u@/d", "mysql://h/d", "mysql://u@h/d?ssl-mode=bogus", "mysql://u@h/d?tls=custom"} {
 		if _, err := parseMySQLURL(bad); err == nil {
 			t.Errorf("%q parsed", bad)
@@ -45,7 +50,18 @@ func TestMySQLLive(t *testing.T) {
 	if target == "" {
 		t.Skip("KEYSTUB_TEST_MYSQL isn't set")
 	}
+	// Without TLS first, with the server's RSA key: that caches the
+	// user's hash, so the (unverified) TLS sign-in after it takes the fast
+	// path. Full authentication over unverified TLS is refused.
+	mysqlQuery(t, withQuery(target, "ssl-mode=disabled&get-server-public-key=true"))
 	mysqlQuery(t, target)
+}
+
+func withQuery(target, q string) string {
+	if strings.Contains(target, "?") {
+		return target + "&" + q
+	}
+	return target + "?" + q
 }
 
 // TestMySQLLiveNoTLS signs in without TLS: caching_sha2_password's full
@@ -56,11 +72,7 @@ func TestMySQLLiveNoTLS(t *testing.T) {
 	if target == "" {
 		t.Skip("KEYSTUB_TEST_MYSQL isn't set")
 	}
-	sep := "?"
-	if strings.Contains(target, "?") {
-		sep = "&"
-	}
-	mysqlQuery(t, target+sep+"ssl-mode=disabled")
+	mysqlQuery(t, withQuery(target, "ssl-mode=disabled&get-server-public-key=true"))
 }
 
 func mysqlQuery(t *testing.T, target string) {
@@ -116,6 +128,9 @@ func TestMySQLWrongPassword(t *testing.T) {
 	}
 	mt, _ := parseMySQLURL(target)
 	bad := strings.Replace(target, ":"+mt.password+"@", ":wrong@", 1)
+	// A wrong password always takes full authentication: without TLS,
+	// with the server's key, to reach the database's own refusal.
+	bad = withQuery(bad, "ssl-mode=disabled&get-server-public-key=true")
 	addr := serveOnce(t, Target{Protocol: MySQL, URL: bad}, Config{})
 	conn, r, _ := mysqlHello(t, addr)
 	defer conn.Close()

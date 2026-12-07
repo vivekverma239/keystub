@@ -35,3 +35,19 @@ func TestSCRAMRefusesShortNonce(t *testing.T) {
 		t.Fatal("an iteration count past the cap was taken")
 	}
 }
+
+func TestRedact(t *testing.T) {
+	cases := map[string]string{
+		`ALTER ROLE app WITH LOGIN PASSWORD 'hunter''2'`:             `ALTER ROLE app WITH LOGIN PASSWORD '…'`,
+		`create user bob identified by "s3cret"`:                     `create user bob identified by '…'`,
+		`CREATE USER x IDENTIFIED WITH caching_sha2_password BY 'p'`: `CREATE USER x IDENTIFIED WITH caching_sha2_password BY '…'`,
+		`SET PASSWORD = 'abc'`:                                       `SET PASSWORD = '…'`,
+		`createUser admin {"pwd":"top\"secret","roles":[]}`:          `createUser admin {"pwd":'…',"roles":[]}`,
+		`select password_hash from users where email = 'a@b.c'`:      `select password_hash from users where email = 'a@b.c'`,
+	}
+	for in, want := range cases {
+		if got := Redact(in); got != want {
+			t.Errorf("Redact(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
