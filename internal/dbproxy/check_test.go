@@ -172,3 +172,66 @@ func dbProtocolForTest(raw string) error {
 	_, err := parseMySQLURL(raw)
 	return err
 }
+
+// A TCP proxy in front of a database that's down (Fly's, say) accepts the
+// connection and drops it: that's no answer (connect), not a wrong server,
+// and the message names no socket addresses.
+func TestCheckProxyWithNothingBehind(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0) // a reset, as Fly's proxy sends
+			}
+			c.Close()
+		}
+	}()
+	addr := l.Addr().String()
+	for name, c := range map[string]struct {
+		p   Protocol
+		raw string
+	}{
+		"postgres":        {Postgres, "postgres://u:p@" + addr + "/db?sslmode=disable"},
+		"postgres direct": {Postgres, "postgres://u:p@" + addr + "/db?sslmode=require&sslnegotiation=direct"},
+		"mysql":           {MySQL, "mysql://u:p@" + addr + "/db"},
+		"mongodb":         {MongoDB, "mongodb://u:p@" + addr + "/db"},
+		"mongodb tls":     {MongoDB, "mongodb://u:p@" + addr + "/db?tls=true"},
+		"redis":           {Redis, "redis://:p@" + addr},
+		"rediss":          {Redis, "rediss://:p@" + addr},
+	} {
+		r := Check(context.Background(), Target{Protocol: c.p, URL: c.raw}, Config{})
+		if r.OK || r.Stage != StageConnect || strings.Contains(r.Message, "127.0.0.1") || strings.Contains(r.Message, "tcp") {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+
+	// One that accepts and never says anything.
+	quiet, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer quiet.Close()
+	go func() {
+		for {
+			c, err := quiet.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	r := Check(ctx, Target{Protocol: MySQL, URL: "mysql://u:p@" + quiet.Addr().String() + "/db"}, Config{})
+	if r.Stage != StageConnect {
+		t.Fatalf("quiet: %+v", r)
+	}
+}
