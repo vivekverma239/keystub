@@ -14,6 +14,24 @@ command ──(no password)──▶ keystub agent ──CONNECT <id>.db.keystub
                                                                                       POST /gateway/db/log  each statement
 ```
 
+## Setting one up
+
+`keystub init` finds connection strings in `.env` by their scheme (`postgres://`, `postgresql://`, `mysql://`, `mariadb://`, `mongodb://`, `mongodb+srv://`, `redis://`, `rediss://`), whatever the variable is called, as long as it ends in `_URL`, `_URI` or `_DSN`. Each is saved for that environment alone and linked; a variable other than the service's own (`PG_URL` for Postgres, say) is kept with the saved string, so the box gets the name the code reads. An environment links one database of each kind.
+
+Each one is then tested from the gateway, where every connection will come from: `POST /db/check` with the environment token and `{"database": id}` makes the gateway get the database from the edge, as a tunnel would, and sign in once. The answer says where it stopped:
+
+| `stage` | Meaning |
+| --- | --- |
+| `resolve` | The host name doesn't resolve. |
+| `connect` | Nothing answered: often a firewall or an IP allow-list. |
+| `private` | A private address, which the gateway doesn't reach. |
+| `tls` | TLS was needed, refused or couldn't be verified. |
+| `auth` | The user or password was turned down. |
+| `database` | The database named doesn't exist, or the user can't use it. |
+| `protocol` | Not that kind of server, or an option Keystub doesn't speak. |
+
+The control plane adds a `hint` (where to allow the gateway in Supabase, Neon, Atlas, RDS…); `keystub init` prints it, and `keystub doctor` tests each linked database again.
+
 ## On the box
 
 The edge's catalog (`GET /catalog`) lists the token's databases and the gateway:

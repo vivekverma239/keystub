@@ -110,6 +110,8 @@ type service struct {
 	// variables are what it is delivered as.
 	Kind      string   `json:"kind"`
 	Variables []string `json:"variables"`
+	// A database's wire protocol (kind database).
+	Protocol string `json:"protocol,omitempty"`
 }
 
 // varNames are the names of a service's key variables, without templates.

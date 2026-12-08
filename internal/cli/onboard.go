@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -35,6 +36,10 @@ type initStep struct {
 	Secret bool `json:"secret,omitempty"`
 	// Custom is a secret no service reads yet: init makes one for it.
 	Custom bool `json:"custom,omitempty"`
+	// Database is a connection string kept in Keystub: the box reaches it
+	// through the gateway and never gets the password. Var is the
+	// variable keystub run sets, when it isn't the service's own.
+	Database bool `json:"database,omitempty"`
 }
 
 type initPlan struct {
@@ -53,7 +58,9 @@ type initPlan struct {
 	Backup    string     `json:"backup,omitempty"`
 	TokenID   string     `json:"tokenId,omitempty"`
 	FileSet   []string   `json:"fileSet,omitempty"`
-	NextSteps []string   `json:"nextSteps"`
+	// Checks are the databases init set up, each tested from the gateway.
+	Checks    []dbCheck `json:"checks,omitempty"`
+	NextSteps []string  `json:"nextSteps"`
 }
 
 // skipped is a variable init leaves alone, and why.
@@ -90,6 +97,7 @@ type reader struct {
 	templated bool
 	secret    bool // a delivered secret's variable (Postgres's DATABASE_URL)
 	minted    bool // a minted service's variable (AWS's AWS_ACCESS_KEY_ID): never saved from the file
+	database  bool // a database's variable (Postgres's DATABASE_URL): kept in Keystub, reached through the gateway
 	// mintedAlt is a minted service that reads the same variable as this
 	// stand-in (Fly.io's FLY_API_TOKEN): init links it instead when the
 	// account has a key saved for it.
@@ -115,14 +123,14 @@ func (c *ctx) readers() (map[string]reader, error) {
 					out[name] = reader{service: s, added: i == 0, templated: hasTmpl && tmpl != "{key}"}
 				}
 			}
-			if s.Kind == "secret" || s.Kind == "minted" {
+			if s.Kind == "secret" || s.Kind == "minted" || s.Kind == "database" {
 				for _, name := range s.Variables {
 					// A minted service's plain settings (AWS_REGION, a project)
 					// say nothing about a key: only its credential names count.
 					if s.Kind == "minted" && !looksSecret(name, "") {
 						continue
 					}
-					r := reader{service: s, added: i == 0, secret: s.Kind == "secret", minted: s.Kind == "minted"}
+					r := reader{service: s, added: i == 0, secret: s.Kind == "secret", minted: s.Kind == "minted", database: s.Kind == "database"}
 					if have, ok := out[name]; !ok {
 						out[name] = r
 					} else if r.minted && !have.secret && !have.minted && have.mintedAlt == nil {
@@ -193,6 +201,20 @@ func (c *ctx) initEnv(args []string) error {
 		canSecrets = canSecrets || r.secret
 	}
 	secretKey := strings.ReplaceAll(plan.Env, "/", "-")
+	// The server's database services, by protocol: a connection string is
+	// one of them by its scheme, whatever its variable is called.
+	dbByProtocol := map[string]reader{}
+	dbVars := map[string][]string{} // a database service's own variables
+	for _, r := range reads {
+		if r.database {
+			dbVars[r.service.ID] = r.service.Variables
+		}
+		if r.database && r.service.Protocol != "" {
+			if _, ok := dbByProtocol[r.service.Protocol]; !ok || r.added {
+				dbByProtocol[r.service.Protocol] = r
+			}
+		}
+	}
 	keys, err := c.listKeys()
 	if err != nil {
 		return err
@@ -230,6 +252,15 @@ func (c *ctx) initEnv(args []string) error {
 		if ok && r.mintedAlt != nil && pickKey(keys, r.mintedAlt.service.ID, plan.KeyName, false) != nil {
 			r = *r.mintedAlt // a short-lived key saved for it: better than a stand-in
 		}
+		if proto := dbProtocolOf(values[n]); proto != "" {
+			// A connection string: the database service of its protocol,
+			// whichever name it's under (DATABASE_URL may be MySQL's).
+			if d, has := dbByProtocol[proto]; has {
+				r, ok = d, true
+			}
+		} else if ok && r.database && strings.TrimSpace(values[n]) != "" {
+			ok = false // DATABASE_URL set to SQLite or the like: a secret of its own, if anything
+		}
 		if ok && r.secret && n == "DATABASE_URL" && values[n] != "" && !isPostgresURL(values[n]) {
 			ok = false // a MySQL or SQLite URL: kept as a secret of its own
 		}
@@ -257,18 +288,35 @@ func (c *ctx) initEnv(args []string) error {
 		case holdsToken(values[n]):
 			plan.Skipped = append(plan.Skipped, skipped{n, "already a Keystub token"})
 			continue
+		case r.database && isLocalDatabaseURL(values[n]):
+			plan.Skipped = append(plan.Skipped, skipped{n, "already keystub run's local URL"})
+			continue
+		case r.database && dbHostUnreachable(values[n]):
+			plan.Skipped = append(plan.Skipped, skipped{n, "a " + r.service.Name + " database on this machine or a private network: Keystub's gateway can't reach it, so it stays in the file"})
+			continue
+		case r.database && !dbVarOK(n):
+			plan.Skipped = append(plan.Skipped, skipped{n, "a " + r.service.Name + " connection string, but keystub run sets a database only in a variable ending in _URL, _URI or _DSN: rename it (DATABASE_URL, say) and run init again"})
+			continue
+		case r.database && seen[r.service.ID]:
+			plan.Skipped = append(plan.Skipped, skipped{n, "another variable already gives this environment's " + r.service.Name + " database: an environment links one database of each kind"})
+			continue
 		case seen[r.service.ID]:
 			plan.Skipped = append(plan.Skipped, skipped{n, "another variable already gives the " + r.service.ID + " key"})
 			continue
 		}
-		st := initStep{Service: r.service.ID, Var: n, AddService: !r.added, SaveKey: true, Link: true, Key: plan.KeyName, Secret: r.secret}
-		if r.secret {
+		st := initStep{Service: r.service.ID, Var: n, AddService: !r.added, SaveKey: true, Link: true, Key: plan.KeyName, Secret: r.secret, Database: r.database}
+		if r.database {
+			// Built in: nothing to add. Its connection string is this
+			// environment's own, as a secret's is.
+			st.AddService = false
+		}
+		if r.secret || r.database {
 			// A secret is this environment's own: another project's database
 			// URL is never the one to use.
 			st.Key = secretKey
 			st.Custom = !r.added && r.service.Kind == "secret" && len(r.service.Hosts) == 0 && !inCatalog(reads, r.service.ID)
 		}
-		if k := pickKey(keys, st.Service, st.Key, named || r.secret); k != nil {
+		if k := pickKey(keys, st.Service, st.Key, named || r.secret || r.database); k != nil {
 			// A saved key to link: the file's value isn't read, so it may be
 			// empty (a copied .env.example) or anything else.
 			st.SaveKey, st.Key, st.Shared = false, k.Name, !r.secret && !strings.EqualFold(k.Name, plan.KeyName)
@@ -394,6 +442,9 @@ func (c *ctx) initEnv(args []string) error {
 				return err
 			}
 			body := map[string]any{"service": st.Service, "name": st.Key, "value": strings.TrimSpace(v)}
+			if st.Database && !slices.Contains(dbVars[st.Service], st.Var) {
+				body["variable"] = st.Var // the name the code reads it from
+			}
 			if err := c.call("POST", "/api/keys", body, nil); err != nil {
 				return fmt.Errorf("saving the %s key: %w", st.Service, err)
 			}
@@ -416,6 +467,15 @@ func (c *ctx) initEnv(args []string) error {
 			return fmt.Errorf("linking %s: %w", st.Service, err)
 		}
 	}
+	// Each database set up is tested at once, from the gateway, so a
+	// firewall or a wrong password shows now rather than at the first query.
+	for _, st := range plan.Steps {
+		if st.Database {
+			d := c.testDatabase(path, st.Service)
+			d.Var = st.Var
+			plan.Checks = append(plan.Checks, d)
+		}
+	}
 	if plan.WriteEnv {
 		if err := c.initWrite(&plan, path); err != nil {
 			return err
@@ -428,6 +488,13 @@ func (c *ctx) initEnv(args []string) error {
 	defer c.offerConnect(plan.Env, filepath.Dir(plan.File))
 	return c.emit(plan, func(w io.Writer) {
 		fmt.Fprintf(w, "Done: %s is set up.\n", plan.Env)
+		for _, d := range plan.Checks {
+			mark := "ok"
+			if !d.OK {
+				mark = "FAILED"
+			}
+			fmt.Fprintf(w, "%s %s: %s\n", d.Var, mark, d.line())
+		}
 		if plan.FileSet != nil {
 			fmt.Fprintf(w, "%s now holds a Keystub token in %s (token %s).\n", plan.File, strings.Join(plan.FileSet, ", "), plan.TokenID)
 			if plan.Backup != "" {
@@ -533,6 +600,20 @@ func (c *ctx) initNext(plan initPlan) []string {
 	if plan.FileSet == nil && len(plan.Steps) > 0 {
 		next = append(next, fmt.Sprintf("keystub setup %s --env-file %s --dry-run   (shows what setup writes into %s: stand-ins for the keys and the secrets; only with the person's yes, run it again without --dry-run, adding --yes when it replaces real keys; the file is copied to %s first)", shellQuote(plan.Env), shellQuote(setupFile(plan)), setupFile(plan), c.backupDir()))
 	}
+	var dbVars []string
+	for _, st := range plan.Steps {
+		if st.Database {
+			dbVars = append(dbVars, st.Var)
+		}
+	}
+	for _, d := range plan.Checks {
+		if !d.OK {
+			next = append(next, fmt.Sprintf("fix %s (%s), then check it again: keystub doctor %s --env-file %s", d.Var, d.line(), shellQuote(plan.Env), shellQuote(plan.File)))
+		}
+	}
+	if len(dbVars) > 0 && !plan.DryRun {
+		next = append(next, fmt.Sprintf("start the app with keystub run -- <command>: it sets %s to a local port that reaches the database through Keystub, and logs each statement. %s still holds the real connection string; once keystub run works, ask the person before removing it from the file", strings.Join(dbVars, ", "), plan.File))
+	}
 	next = append(next, "keystub doctor "+shellQuote(plan.Env)+" --env-file "+shellQuote(plan.File))
 	return next
 }
@@ -548,6 +629,8 @@ func (c *ctx) printPlan(w io.Writer, plan initPlan) {
 			do = append(do, "add the service")
 		}
 		switch {
+		case st.SaveKey && st.Database:
+			do = append(do, fmt.Sprintf("save %s's connection string for %s alone, kept in Keystub: keystub run sets %s to a local port, and the box never gets the password", st.Var, plan.Env, st.Var))
 		case st.SaveKey && st.Secret:
 			do = append(do, fmt.Sprintf("save %s as a secret of %s alone, handed to the box as it is", st.Var, plan.Env))
 		case st.SaveKey:
@@ -685,8 +768,8 @@ func (c *ctx) doctor(args []string) error {
 	probed := map[string]bool{}
 	for _, n := range names {
 		r, ok := reads[n]
-		if !ok {
-			continue
+		if !ok || r.database {
+			continue // a database is tested below, whatever the file holds
 		}
 		id := r.service.ID
 		v := values[n]
@@ -705,6 +788,21 @@ func (c *ctx) doctor(args []string) error {
 			probed[id] = true
 			status, detail := c.probe(edge, id, tokenIn(v))
 			add(n, status, "%s", detail)
+		}
+	}
+	// Each linked database, tested from the gateway: a firewall, a wrong
+	// password or a renamed database shows here.
+	tested := map[string]bool{}
+	for _, id := range svcs {
+		if tested[id] || !isDatabaseService(reads, id) {
+			continue
+		}
+		tested[id] = true
+		d := c.testDatabase(path, id)
+		if d.OK {
+			add(id, "ok", "%s", d.line())
+		} else {
+			add(id, "fail", "%s", d.line())
 		}
 	}
 	// Each linked service's base URL variable, where the file sets it.

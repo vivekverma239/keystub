@@ -3,9 +3,11 @@ package gateway
 import (
 	"bufio"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -194,5 +196,66 @@ func TestDatabaseLogBudget(t *testing.T) {
 	a.add(st(50))
 	if len(a.pending) != 2 {
 		t.Fatalf("pending %d after room was made", len(a.pending))
+	}
+}
+
+func postCheck(t *testing.T, addr, token, body string) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", "http://"+addr+"/db/check", strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestDatabaseCheck(t *testing.T) {
+	e := newFakeEdge(t)
+	tok := e.addToken("acct_a")
+	e.dbs = map[string]string{"main": "postgres://app:secret@127.0.0.1:5432/main"}
+	_, addr := startGateway(t, e, nil) // private addresses refused, as in production
+
+	if st, _ := postCheck(t, addr, "", `{"database":"main"}`); st != 401 {
+		t.Fatalf("no token: %d", st)
+	}
+	if st, _ := postCheck(t, addr, "sk-stub-"+strings.Repeat("0", 36), `{"database":"main"}`); st != 401 {
+		t.Fatalf("unknown token: %d", st)
+	}
+	if st, _ := postCheck(t, addr, tok, `{}`); st != 400 {
+		t.Fatalf("no database: %d", st)
+	}
+	if st, out := postCheck(t, addr, tok, `{"database":"other"}`); st != 403 || !strings.Contains(out["error"].(string), "no database other") {
+		t.Fatalf("not linked: %d %v", st, out)
+	}
+	st, out := postCheck(t, addr, tok, `{"database":"main"}`)
+	if st != 200 || out["ok"] != false || out["stage"] != "private" || out["host"] != "127.0.0.1" {
+		t.Fatalf("private: %d %v", st, out)
+	}
+	if st, _ := postCheck(t, addr, tok, `{"database":"main"}`); st != 429 {
+		t.Fatalf("again at once: %d", st)
+	}
+	if b, _ := json.Marshal(out); strings.Contains(string(b), "secret") {
+		t.Fatalf("the password in the answer: %s", b)
+	}
+
+	target := os.Getenv("KEYSTUB_TEST_POSTGRES")
+	if target == "" {
+		return
+	}
+	e.dbs["main"] = target
+	_, addr = startGateway(t, e, func(g *Gateway) { // a new gateway: no recent check
+
+		g.blockPrivate = false
+		g.dial = (&net.Dialer{Timeout: 5 * time.Second}).Dial
+	})
+	st, out = postCheck(t, addr, tok, `{"database":"main"}`)
+	if st != 200 || out["ok"] != true || !strings.HasPrefix(out["server"].(string), "PostgreSQL") {
+		t.Fatalf("live: %d %v", st, out)
 	}
 }
