@@ -7,8 +7,11 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -61,6 +64,10 @@ func Check(ctx context.Context, t Target, c Config) CheckResult {
 	// connection's deadlines are held to the check's, which the
 	// protocols' own longer ones would otherwise pass.
 	limit, _ := ctx.Deadline()
+	// answered is whether any server sent a byte: a TCP proxy in front of
+	// a database that's down (Fly's, a load balancer) accepts the
+	// connection and then drops it, which is no answer, not a wrong server.
+	var answered atomic.Bool
 	dial := c.Dial
 	c.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dial(ctx, network, addr)
@@ -68,7 +75,7 @@ func Check(ctx context.Context, t Target, c Config) CheckResult {
 			return nil, &dialError{err}
 		}
 		_ = conn.SetDeadline(limit)
-		return &cappedConn{Conn: conn, limit: limit}, nil
+		return &cappedConn{Conn: conn, limit: limit, answered: &answered}, nil
 	}
 	start := time.Now()
 	var server string
@@ -91,6 +98,11 @@ func Check(ctx context.Context, t Target, c Config) CheckResult {
 		return res
 	}
 	res.Stage, res.Message = classify(err)
+	if !answered.Load() && (res.Stage == StageProtocol || res.Stage == StageTLS) {
+		if m, ok := noAnswer(err); ok {
+			res.Stage, res.Message = StageConnect, m
+		}
+	}
 	return res
 }
 
@@ -100,10 +112,20 @@ type dialError struct{ err error }
 func (e *dialError) Error() string { return e.err.Error() }
 func (e *dialError) Unwrap() error { return e.err }
 
-// cappedConn never lets a deadline go past limit.
+// cappedConn never lets a deadline go past limit, and notes when the
+// server sends anything.
 type cappedConn struct {
 	net.Conn
-	limit time.Time
+	limit    time.Time
+	answered *atomic.Bool
+}
+
+func (c *cappedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.answered.Store(true)
+	}
+	return n, err
 }
 
 func (c *cappedConn) cap(t time.Time) time.Time {
@@ -191,11 +213,28 @@ func classify(err error) (Stage, string) {
 		}
 		return StageProtocol, re.msg
 	case isTLSError(err):
+		var op *net.OpError
+		if errors.As(err, &op) && op.Err != nil {
+			// A socket error during the handshake: without its addresses.
+			return StageTLS, "the TLS handshake failed: " + oneLine(op.Err.Error())
+		}
 		return StageTLS, oneLine(err.Error())
 	case errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
 		return StageProtocol, "the server stopped answering while signing in"
 	}
-	return StageProtocol, oneLine(err.Error())
+	return StageProtocol, oneLine(dialMessage(err))
+}
+
+// noAnswer is the sentence for err when no server sent a byte: the
+// connection was closed or reset, or went quiet, before anything answered.
+func noAnswer(err error) (string, bool) {
+	switch {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE), errors.Is(err, net.ErrClosed):
+		return "the connection was closed before anything answered: is the database running and open to Keystub's gateway, and is it the right kind of server on that port?", true
+	case errors.Is(err, context.DeadlineExceeded) || isTimeout(err):
+		return "the connection opened, but nothing answered: is the database running, and is it the right kind of server on that port?", true
+	}
+	return "", false
 }
 
 // stagedError is an error a check step already placed.
