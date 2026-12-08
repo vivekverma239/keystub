@@ -15,8 +15,11 @@ import (
 func TestHourlyMetrics(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "keystub.db")
 	d := open(t, path)
-	ev := NewEvents(d, 0)
 	h := time.Date(2026, 10, 31, 14, 0, 0, 0, time.UTC)
+	// The test's clock, so the 30-day prune never takes its entries.
+	now := func() time.Time { return h.Add(2 * time.Hour) }
+	ev := NewEvents(d, 0)
+	ev.Now = now
 	cost := int64(500)
 	for _, e := range []core.Entry{
 		{Time: h.Add(time.Minute), Project: "app", Env: "app/dev", TokenID: "tk_1", Service: "openai", Model: "gpt-6-sol", Operation: "chat",
@@ -54,6 +57,7 @@ func TestHourlyMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev = NewEvents(d, 0)
+	ev.Now = now
 	again, _ := ev.Metrics(ctx, usage.Query{From: h, By: []string{"service"}})
 	if len(again) != 1 || again[0].Requests != 4 || again[0].InputTokens != 150 {
 		t.Fatalf("backfill %+v", again)
