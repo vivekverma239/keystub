@@ -88,11 +88,73 @@ func (g *Gateway) serveDB(w http.ResponseWriter, r *http.Request, s *session, to
 	}
 }
 
+// serveDBCheck is POST /db/check: the onboarding test of a database the
+// token's environment links. With Authorization: Bearer <token> and
+// {"database": id}, the gateway gets the database from the edge as a
+// tunnel would, signs in once and answers dbproxy.CheckResult (200), so a
+// person sees whether Keystub can reach it from here, the gateway's own
+// addresses, and why not. 401 is a token the edge refuses, 403 a database
+// it refuses for the token. Nothing is logged but that a check ran.
+func (g *Gateway) serveDBCheck(w http.ResponseWriter, r *http.Request) {
+	answer := func(status int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	token = strings.TrimSpace(token)
+	if !ok || token == "" {
+		answer(http.StatusUnauthorized, map[string]string{"error": "send the environment token as Authorization: Bearer <token>"})
+		return
+	}
+	var in struct {
+		Database string `json:"database"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil || in.Database == "" || strings.ContainsAny(in.Database, "./ ") {
+		answer(http.StatusBadRequest, map[string]string{"error": `send {"database": "<id>"}`})
+		return
+	}
+	s, err := g.session(r.Context(), token)
+	var no *refused
+	switch {
+	case errors.As(err, &no):
+		answer(http.StatusUnauthorized, map[string]string{"error": no.msg})
+		return
+	case errors.Is(err, errBusy):
+		answer(http.StatusServiceUnavailable, map[string]string{"error": "the gateway is busy; try again"})
+		return
+	case err != nil:
+		g.cfg.ErrorLog.Printf("keystub gateway: %v", err)
+		answer(http.StatusBadGateway, map[string]string{"error": "couldn't check the token with the edge; try again"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	target, err := g.dbTarget(ctx, token, in.Database, s.account)
+	cancel()
+	var off *dbRefused
+	switch {
+	case errors.As(err, &no):
+		answer(http.StatusUnauthorized, map[string]string{"error": no.msg})
+		return
+	case errors.As(err, &off):
+		answer(http.StatusForbidden, map[string]string{"error": off.msg})
+		return
+	case err != nil:
+		g.cfg.ErrorLog.Printf("keystub gateway: %v", err)
+		answer(http.StatusBadGateway, map[string]string{"error": "couldn't get the database from the edge; try again"})
+		return
+	}
+	res := dbproxy.Check(r.Context(), target, dbproxy.Config{Dial: g.dbDial})
+	g.cfg.ErrorLog.Printf("keystub gateway: database %s: check %s", in.Database, map[bool]string{true: "passed", false: "failed at " + string(res.Stage)}[res.OK])
+	answer(http.StatusOK, res)
+}
+
 func (g *Gateway) dbDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if g.blockPrivate {
 		c, err := proxy.PublicDialer().DialContext(ctx, network, addr)
 		if proxy.IsPrivateRefusal(err) {
-			return nil, errors.New("the database is at a private address, which the gateway doesn't connect to")
+			return nil, dbproxy.ErrPrivate
 		}
 		return c, err
 	}

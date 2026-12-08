@@ -195,6 +195,10 @@ type refused struct{ msg string }
 func (e *refused) Error() string { return e.msg }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/db/check" {
+		g.serveDBCheck(w, r)
+		return
+	}
 	if r.Method != http.MethodConnect {
 		// Plain-HTTP proxying would carry tokens and requests in the clear
 		// past this hop, and nothing is decrypted for it anyway.
