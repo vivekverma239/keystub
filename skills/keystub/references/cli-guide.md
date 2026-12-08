@@ -37,14 +37,23 @@ The short way, for a project with a .env file:
    keystub setup --yes --json         (only if the person agrees: stand-ins in .env in place of
                                        the real keys, each SDK's base URL on the edge, and the
                                        secrets; a token for this folder, kept, never printed)
-   keystub doctor --json              (checks sign-in, links, the .env file, and the token)
+   keystub doctor --json              (checks sign-in, links, the .env file, the token, and each database from the gateway)
    keystub status --json              (what is set up here, and "next": what to do next)
    init reads .env in this folder (else .env.local, else the names in
    .env.example, else the variables the code reads) and uses the
    environment <folder>/dev, which it writes to .keystub.json for setup and
-   doctor; name others with --env-file FILE and PROJECT/ENV. A variable no
-   service reads but that holds a secret (a database URL, a deploy key) is
-   saved as that environment's own secret, never shared with another. For a
+   doctor; name others with --env-file FILE and PROJECT/ENV. A database
+   connection string (postgres://, mysql://, mongodb://, mongodb+srv://,
+   redis://, rediss://, under any variable ending in _URL, _URI or _DSN) is
+   kept in Keystub for that environment alone: init tests it at once from
+   Keystub's gateway ("checks" in the JSON, each with a "hint" when it
+   fails: a firewall, the password, TLS, the database name), and
+   `keystub run -- CMD` sets the variable to a local port that reaches the
+   database through the gateway, which signs in and logs every statement;
+   the box never gets the password. One database of each kind per
+   environment. A variable no service reads but that holds another secret
+   (a deploy key) is saved as that environment's own secret, never shared
+   with another. For a
    service the account already has a saved key for (a teammate's), init links
    that key, the one linked most, and doesn't save the file's; otherwise it
    saves the file's as "personal". --key-name NAME uses or saves that name

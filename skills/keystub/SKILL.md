@@ -14,11 +14,14 @@ on the way out, only for that service's hosts.
 - A **token** belongs to one environment: an environment token covers every
   service it links; a service token covers the services named with
   `--service` (one, or several: repeat it or give a comma list).
-- A linked service reaches a program one of three ways (`kind` in
+- A linked service reaches a program one of four ways (`kind` in
   `keystub status --json`): a **stand-in** (a token where the key was; the real
   key never leaves Keystub), **minted** (a short-lived credential, such as
-  Google Cloud or AWS) or a **secret** (the value as it is, such as a database
-  URL).
+  Google Cloud or AWS), a **database** (Postgres, MySQL, MongoDB or Redis:
+  `keystub run` points its variable at a local port that reaches it through
+  Keystub's gateway, which signs in and logs every statement; the password
+  never reaches the box) or a **secret** (the value as it is, such as a
+  deploy key).
 
 Do every step with the `keystub` CLI. Don't call Keystub's HTTP API
 yourself, and don't edit `.env` files by hand to move keys or tokens: the
@@ -95,8 +98,11 @@ chose and why.
   - A CI job or a sandbox that calls a few services: a token for just those,
     with an expiry: `--service openai --service anthropic --ttl 1d`.
   - A job that also needs minted credentials (Google Cloud, AWS) or secrets
-    (a database URL): those come only with a token for every service and a
+    (a deploy key): those come only with a token for every service and a
     delivery key (`--delivery`), so use that, with an expiry.
+  - A job that uses a database: run it with `keystub run -- CMD` and an
+    environment token; the database variable is set for the command, with no
+    password in it.
   - Never a token without `--ttl` for a box you don't control.
 - **Which key.** Reuse a saved key before adding one: `keystub keys list --json`.
   A teammate's shared key is fine for dev; ask before linking a key named
@@ -148,9 +154,21 @@ in this folder and uses the environment `<folder>/dev`; name others with
    links that key or says to add one there; tell the user. Where the account
    has a short-lived Fly.io or Cloudflare key saved, init links it instead of
    a stand-in.
+   A database connection string (`postgres://`, `mysql://`, `mongodb://`,
+   `mongodb+srv://`, `redis://`) is a step with `database: true`, under
+   whatever variable the code reads (ending in `_URL`, `_URI` or `_DSN`):
+   it is kept in Keystub for this environment alone. Suggest a read-only
+   database user for an agent, and say that every statement will be logged.
 2. On their yes: `keystub init --yes --json`. It adds the services, saves
    each key straight from the file, makes the environment and links the
-   keys. The `.env` file isn't changed.
+   keys. The `.env` file isn't changed. Each database is tested at once
+   from Keystub's gateway: `checks` has one per database, `ok` or the
+   `stage` that failed (`connect`: a firewall or IP allow-list, `auth`,
+   `tls`, `database`, `resolve`) with a `hint` to fix it. Tell the user
+   what failed and the hint; after they fix it, `keystub doctor --json`
+   tests again. Run the app with `keystub run -- CMD`: it sets each
+   database's variable to a local port with no password, so the real
+   connection string can come out of `.env` (ask first).
 3. Ask whether to write the stand-ins into `.env` in place of the real
    keys. First `keystub setup --dry-run --json`: `set` lists the variables
    it would write, each with its `protection` (`never-on-box`: a base URL
