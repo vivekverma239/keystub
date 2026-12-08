@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -120,4 +121,34 @@ func isDatabaseService(reads map[string]reader, id string) bool {
 		}
 	}
 	return false
+}
+
+// dbHostUnreachable says whether a connection string's (first) host is one
+// the hosted gateway can never reach: this machine, a private network, or
+// a Docker Compose service name. Such a database stays in the file.
+func dbHostUnreachable(v string) bool {
+	_, rest, ok := strings.Cut(strings.TrimSpace(v), "://")
+	if !ok {
+		return false
+	}
+	authority := rest
+	if i := strings.IndexAny(authority, "/?"); i >= 0 {
+		authority = authority[:i]
+	}
+	if i := strings.LastIndexByte(authority, '@'); i >= 0 {
+		authority = authority[i+1:]
+	}
+	host, _, _ := strings.Cut(authority, ",")
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+	}
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") || !strings.Contains(host, ".")
 }

@@ -56,16 +56,19 @@ func Check(ctx context.Context, t Target, c Config) CheckResult {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	res := CheckResult{Protocol: t.Protocol}
-	// Which step an error came from: a dial's own error is never the
-	// database's answer.
-	var dialErr error
+	// A dial's own error is marked, so it is never taken for the
+	// database's answer, whichever of several hosts it came from. Each
+	// connection's deadlines are held to the check's, which the
+	// protocols' own longer ones would otherwise pass.
+	limit, _ := ctx.Deadline()
 	dial := c.Dial
 	c.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dial(ctx, network, addr)
 		if err != nil {
-			dialErr = err
+			return nil, &dialError{err}
 		}
-		return conn, err
+		_ = conn.SetDeadline(limit)
+		return &cappedConn{Conn: conn, limit: limit}, nil
 	}
 	start := time.Now()
 	var server string
@@ -87,17 +90,44 @@ func Check(ctx context.Context, t Target, c Config) CheckResult {
 		res.OK, res.Server, res.Ms = true, server, time.Since(start).Milliseconds()
 		return res
 	}
-	res.Stage, res.Message = classify(err, dialErr)
+	res.Stage, res.Message = classify(err)
 	return res
 }
 
+// dialError is a dial that failed: no server answered.
+type dialError struct{ err error }
+
+func (e *dialError) Error() string { return e.err.Error() }
+func (e *dialError) Unwrap() error { return e.err }
+
+// cappedConn never lets a deadline go past limit.
+type cappedConn struct {
+	net.Conn
+	limit time.Time
+}
+
+func (c *cappedConn) cap(t time.Time) time.Time {
+	if t.IsZero() || t.After(c.limit) {
+		return c.limit
+	}
+	return t
+}
+
+func (c *cappedConn) SetDeadline(t time.Time) error      { return c.Conn.SetDeadline(c.cap(t)) }
+func (c *cappedConn) SetReadDeadline(t time.Time) error  { return c.Conn.SetReadDeadline(c.cap(t)) }
+func (c *cappedConn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWriteDeadline(c.cap(t)) }
+
 // classify says which stage err comes from, and the sentence to show.
-func classify(err, dialErr error) (Stage, string) {
+func classify(err error) (Stage, string) {
 	var se *stagedError
 	if errors.As(err, &se) {
 		return se.stage, se.msg
 	}
-	if dialErr != nil && errors.Is(err, dialErr) {
+	var de *dialError
+	if errors.Is(err, ErrPrivate) {
+		return StagePrivate, ErrPrivate.Error()
+	}
+	if errors.As(err, &de) {
 		var dns *net.DNSError
 		switch {
 		case errors.Is(err, ErrPrivate):
@@ -150,6 +180,10 @@ func classify(err, dialErr error) (Stage, string) {
 	case errors.As(err, &re):
 		m := strings.ToUpper(re.msg)
 		switch {
+		case strings.Contains(m, "UNKNOWN COMMAND"):
+			// Never the rest: Redis quotes the command's arguments, which
+			// for AUTH is the password.
+			return StageProtocol, "the server doesn't know a command Keystub signs in with (AUTH or SELECT): is it Redis, with AUTH enabled?"
 		case strings.HasPrefix(m, "WRONGPASS"), strings.HasPrefix(m, "NOAUTH"), strings.Contains(m, "PASSWORD"), strings.Contains(m, "AUTH"):
 			return StageAuth, re.msg
 		case strings.Contains(m, "DB INDEX"):

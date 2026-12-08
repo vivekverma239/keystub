@@ -237,6 +237,9 @@ func TestDatabaseCheck(t *testing.T) {
 	if st != 200 || out["ok"] != false || out["stage"] != "private" || out["host"] != "127.0.0.1" {
 		t.Fatalf("private: %d %v", st, out)
 	}
+	if st, _ := postCheck(t, addr, tok, `{"database":"main"}`); st != 429 {
+		t.Fatalf("again at once: %d", st)
+	}
 	if b, _ := json.Marshal(out); strings.Contains(string(b), "secret") {
 		t.Fatalf("the password in the answer: %s", b)
 	}
@@ -246,7 +249,8 @@ func TestDatabaseCheck(t *testing.T) {
 		return
 	}
 	e.dbs["main"] = target
-	_, addr = startGateway(t, e, func(g *Gateway) {
+	_, addr = startGateway(t, e, func(g *Gateway) { // a new gateway: no recent check
+
 		g.blockPrivate = false
 		g.dial = (&net.Dialer{Timeout: 5 * time.Second}).Dial
 	})

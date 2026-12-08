@@ -291,6 +291,9 @@ func (c *ctx) initEnv(args []string) error {
 		case r.database && isLocalDatabaseURL(values[n]):
 			plan.Skipped = append(plan.Skipped, skipped{n, "already keystub run's local URL"})
 			continue
+		case r.database && dbHostUnreachable(values[n]):
+			plan.Skipped = append(plan.Skipped, skipped{n, "a " + r.service.Name + " database on this machine or a private network: Keystub's gateway can't reach it, so it stays in the file"})
+			continue
 		case r.database && !dbVarOK(n):
 			plan.Skipped = append(plan.Skipped, skipped{n, "a " + r.service.Name + " connection string, but keystub run sets a database only in a variable ending in _URL, _URI or _DSN: rename it (DATABASE_URL, say) and run init again"})
 			continue

@@ -131,6 +131,8 @@ func TestInitDatabases(t *testing.T) {
 		"REDIS_URL=redis://:cachepass@cache.example.com:6379",
 		"OTHER_PG_URL=postgres://app:x@other.example.com/other", // a second Postgres
 		"LOCAL_URL=postgres://keystub@127.0.0.1:5555/shop",      // keystub run's own
+		"DEV_URL=postgres://postgres:postgres@localhost/app",    // on this machine
+		"COMPOSE_URL=redis://cache:6379",                        // a Compose service
 		"",
 	}, "\n"))
 
@@ -163,6 +165,9 @@ func TestInitDatabases(t *testing.T) {
 	for _, s := range plan["skipped"].([]any) {
 		sk := s.(map[string]any)
 		skipped[sk["var"].(string)] = sk["reason"].(string)
+	}
+	if !strings.Contains(skipped["DEV_URL"], "this machine") || !strings.Contains(skipped["COMPOSE_URL"], "this machine") {
+		t.Errorf("local databases: %v", skipped)
 	}
 	if !strings.Contains(skipped["CACHE"], "_URL") || !strings.Contains(skipped["OTHER_PG_URL"], "one database of each kind") || !strings.Contains(skipped["LOCAL_URL"], "local URL") {
 		t.Errorf("skipped %v", skipped)
@@ -220,6 +225,19 @@ func TestDBProtocolOf(t *testing.T) {
 	} {
 		if got := dbProtocolOf(v); got != want {
 			t.Errorf("%q: %q", v, got)
+		}
+	}
+}
+
+func TestDBHostUnreachable(t *testing.T) {
+	for v, want := range map[string]bool{
+		"postgres://u:p@localhost/db": true, "postgres://u:p@127.0.0.1:5432/db": true, "mysql://u:p@10.1.2.3/db": true,
+		"redis://cache:6379": true, "mongodb://u:p@[::1]:27017": true, "postgres://u:p@db.internal/x": true,
+		"postgres://u:p@db.example.com/db": false, "mongodb+srv://u:p@cluster0.ab.mongodb.net/db": false,
+		"mongodb://u:p@a.example.com,b.example.com/db": false, "rediss://default:p@x.upstash.io:6379": false,
+	} {
+		if got := dbHostUnreachable(v); got != want {
+			t.Errorf("%s: %v", v, got)
 		}
 	}
 }

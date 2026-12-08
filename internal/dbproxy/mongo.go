@@ -63,6 +63,7 @@ type mongoTarget struct {
 func parseMongoURL(raw string) (mongoTarget, error) {
 	var t mongoTarget
 	scheme, rest, ok := strings.Cut(raw, "://")
+	scheme = strings.ToLower(scheme)
 	switch {
 	case !ok:
 		return t, errors.New("dbproxy: not a mongodb:// connection string")

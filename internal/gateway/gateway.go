@@ -127,11 +127,13 @@ type Gateway struct {
 	cas        *lru[*caEntry]                     // by account ID
 	open       map[string]map[*trackedConn]string // token hash → open connections → token
 	dbOpen     map[dbTunnel]map[net.Conn]string   // open database tunnels → token
-	dbPending  atomic.Int64                       // bytes of statements waiting for the edge, all connections
-	dbBudget   int64                              // dbPending's bound
-	srv        *http.Server
-	stop       chan struct{}
-	stopOnce   sync.Once
+	// dbChecks is each token's last /db/check: one at a time, a few seconds apart.
+	dbChecks  map[string]dbCheckState
+	dbPending atomic.Int64 // bytes of statements waiting for the edge, all connections
+	dbBudget  int64        // dbPending's bound
+	srv       *http.Server
+	stop      chan struct{}
+	stopOnce  sync.Once
 }
 
 // New checks cfg and returns a gateway.

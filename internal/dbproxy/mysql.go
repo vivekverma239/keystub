@@ -93,7 +93,7 @@ type myTarget struct {
 // parseMySQLURL reads mysql://user:pass@host:port/db?ssl-mode=….
 func parseMySQLURL(raw string) (myTarget, error) {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "mysql" {
+	if err != nil || (u.Scheme != "mysql" && u.Scheme != "mariadb") {
 		return myTarget{}, errors.New("dbproxy: not a mysql:// connection string")
 	}
 	t := myTarget{port: "3306", tls: tlsPrefer}

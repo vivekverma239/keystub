@@ -88,6 +88,15 @@ func (g *Gateway) serveDB(w http.ResponseWriter, r *http.Request, s *session, to
 	}
 }
 
+// dbCheckGap is how long after a check ends another for the same token
+// waits.
+const dbCheckGap = 3 * time.Second
+
+type dbCheckState struct {
+	running bool
+	at      time.Time // when it started, or when it ended
+}
+
 // serveDBCheck is POST /db/check: the onboarding test of a database the
 // token's environment links. With Authorization: Bearer <token> and
 // {"database": id}, the gateway gets the database from the edge as a
@@ -145,6 +154,31 @@ func (g *Gateway) serveDBCheck(w http.ResponseWriter, r *http.Request) {
 		answer(http.StatusBadGateway, map[string]string{"error": "couldn't get the database from the edge; try again"})
 		return
 	}
+	// One check per token at a time, and a few seconds apart: each is a
+	// real sign-in, and failed ones can lock the database's user out.
+	key := tokenKey(token)
+	g.mu.Lock()
+	if g.dbChecks == nil {
+		g.dbChecks = map[string]dbCheckState{}
+	}
+	if st, ok := g.dbChecks[key]; ok && (st.running || time.Since(st.at) < dbCheckGap) {
+		g.mu.Unlock()
+		answer(http.StatusTooManyRequests, map[string]string{"error": "a check of this token's database is running or just ran; try again in a few seconds"})
+		return
+	}
+	now := time.Now()
+	for k, st := range g.dbChecks {
+		if !st.running && now.Sub(st.at) > time.Minute {
+			delete(g.dbChecks, k)
+		}
+	}
+	g.dbChecks[key] = dbCheckState{running: true, at: now}
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.dbChecks[key] = dbCheckState{at: time.Now()}
+		g.mu.Unlock()
+	}()
 	res := dbproxy.Check(r.Context(), target, dbproxy.Config{Dial: g.dbDial})
 	g.cfg.ErrorLog.Printf("keystub gateway: database %s: check %s", in.Database, map[bool]string{true: "passed", false: "failed at " + string(res.Stage)}[res.OK])
 	answer(http.StatusOK, res)

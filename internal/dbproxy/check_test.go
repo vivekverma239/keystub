@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // wrong returns raw with its password replaced, or its database renamed.
@@ -121,4 +122,53 @@ func TestCheckStages(t *testing.T) {
 	if r.OK || r.Stage != StageProtocol {
 		t.Fatalf("not postgres: %+v", r)
 	}
+}
+
+func TestCheckHoldsItsDeadline(t *testing.T) {
+	// A server that takes the connection and never answers.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	r := Check(ctx, Target{Protocol: Postgres, URL: "postgres://u:p@" + l.Addr().String() + "/db"}, Config{})
+	if took := time.Since(start); took > 4*time.Second || r.OK {
+		t.Fatalf("took %v: %+v", took, r)
+	}
+}
+
+func TestCheckMongoHostsAllRefused(t *testing.T) {
+	closed := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := l.Addr().String()
+		l.Close()
+		return a
+	}
+	r := Check(context.Background(), Target{Protocol: MongoDB, URL: "mongodb://u:p@" + closed() + "," + closed() + "," + closed() + "/db"}, Config{})
+	if r.Stage != StageConnect {
+		t.Fatalf("%+v", r)
+	}
+	if p := dbProtocolForTest("mariadb://u:p@h/db"); p != nil {
+		t.Fatal(p)
+	}
+}
+
+func dbProtocolForTest(raw string) error {
+	_, err := parseMySQLURL(raw)
+	return err
 }
