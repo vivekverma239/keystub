@@ -43,21 +43,25 @@ type initStep struct {
 }
 
 type initPlan struct {
-	File      string     `json:"file"`
-	Source    string     `json:"source"` // file, example (names only) or code (names found in the code)
-	Env       string     `json:"env"`
-	KeyName   string     `json:"keyName"`
-	MakeEnv   bool       `json:"makeEnv"`
-	Steps     []initStep `json:"steps"`
-	Skipped   []skipped  `json:"skipped"`
-	WriteEnv  bool       `json:"writeEnv"`
-	BaseURLs  bool       `json:"baseUrls"`
-	WriteVars []string   `json:"writeVars,omitempty"` // what --write-env sets in the file
-	Changes   bool       `json:"changes"`
-	DryRun    bool       `json:"dryRun"`
-	Backup    string     `json:"backup,omitempty"`
-	TokenID   string     `json:"tokenId,omitempty"`
-	FileSet   []string   `json:"fileSet,omitempty"`
+	File    string     `json:"file"`
+	Source  string     `json:"source"` // file, example (names only) or code (names found in the code)
+	Env     string     `json:"env"`
+	KeyName string     `json:"keyName"`
+	MakeEnv bool       `json:"makeEnv"`
+	Steps   []initStep `json:"steps"`
+	Skipped []skipped  `json:"skipped"`
+	// Reuse and Missing come from a hosted server's plan, for variables
+	// init has no step for: a saved key to link, and a key to paste.
+	Reuse     []connectItem `json:"reuse"`
+	Missing   []connectItem `json:"missing"`
+	WriteEnv  bool          `json:"writeEnv"`
+	BaseURLs  bool          `json:"baseUrls"`
+	WriteVars []string      `json:"writeVars,omitempty"` // what --write-env sets in the file
+	Changes   bool          `json:"changes"`
+	DryRun    bool          `json:"dryRun"`
+	Backup    string        `json:"backup,omitempty"`
+	TokenID   string        `json:"tokenId,omitempty"`
+	FileSet   []string      `json:"fileSet,omitempty"`
 	// Checks are the databases init set up, each tested from the gateway.
 	Checks    []dbCheck `json:"checks,omitempty"`
 	NextSteps []string  `json:"nextSteps"`
@@ -169,7 +173,7 @@ func (c *ctx) initEnv(args []string) error {
 		return usageErr("there's no .env to write a token into (init read %s): run keystub setup after init, which writes one", map[string]string{"example": src.File, "code": "the code"}[src.Kind])
 	}
 	named := p.flags["key-name"] != ""
-	plan := initPlan{File: file, Source: src.Kind, KeyName: p.flags["key-name"], WriteEnv: p.has("write-env"), BaseURLs: p.has("base-urls"), DryRun: p.has("dry-run"), Steps: []initStep{}, Skipped: []skipped{}}
+	plan := initPlan{File: file, Source: src.Kind, KeyName: p.flags["key-name"], WriteEnv: p.has("write-env"), BaseURLs: p.has("base-urls"), DryRun: p.has("dry-run"), Steps: []initStep{}, Skipped: []skipped{}, Reuse: []connectItem{}, Missing: []connectItem{}}
 	if plan.BaseURLs && !plan.WriteEnv {
 		return usageErr("--base-urls goes with --write-env")
 	}
@@ -357,10 +361,15 @@ func (c *ctx) initEnv(args []string) error {
 		}
 		plan.Steps = append(plan.Steps, st)
 	}
+	if err := c.serverPlan(&plan, names); err != nil {
+		return err
+	}
 	for _, st := range plan.Steps {
 		plan.Changes = plan.Changes || st.AddService || st.SaveKey || st.Link
 	}
-	if plan.WriteEnv && len(plan.Steps) > 0 {
+	plan.Changes = plan.Changes || len(plan.Reuse) > 0 || (len(plan.Missing) > 0 && c.canAsk())
+	setsUp := len(plan.Steps) > 0 || len(plan.Reuse) > 0
+	if plan.WriteEnv && setsUp {
 		// What the token file will set: the key variables of every service
 		// the environment links once this is done, and with --base-urls
 		// their base URLs, as the account's own copy of each service has
@@ -374,6 +383,9 @@ func (c *ctx) initEnv(args []string) error {
 		covered := map[string]bool{}
 		for _, st := range plan.Steps {
 			covered[st.Service] = true
+		}
+		for _, r := range plan.Reuse {
+			covered[r.Service] = true
 		}
 		for id := range linked {
 			covered[id] = true
@@ -391,8 +403,8 @@ func (c *ctx) initEnv(args []string) error {
 			plan.WriteVars = append(plan.WriteVars, s.varNames()...)
 		}
 	}
-	plan.Changes = plan.Changes || plan.MakeEnv || (plan.WriteEnv && len(plan.Steps) > 0)
-	if len(plan.Steps) == 0 && len(linked) == 0 {
+	plan.Changes = plan.Changes || plan.MakeEnv || (plan.WriteEnv && setsUp)
+	if len(plan.Steps) == 0 && len(linked) == 0 && len(plan.Reuse) == 0 && len(plan.Missing) == 0 {
 		if len(plan.Skipped) > 0 {
 			var why []string
 			for _, sk := range plan.Skipped {
@@ -450,6 +462,11 @@ func (c *ctx) initEnv(args []string) error {
 			}
 		}
 	}
+	// Missing keys are asked for now, after the person said yes to the plan.
+	var pasted []map[string]any
+	if c.canAsk() {
+		pasted = c.askMissing(&plan)
+	}
 	if plan.MakeEnv {
 		if err := c.makeEnv(plan.Env); err != nil {
 			return err
@@ -466,6 +483,9 @@ func (c *ctx) initEnv(args []string) error {
 		if err := c.call("PUT", path+"/links/"+st.Service, map[string]any{"key": k.ID, "serviceToken": false}, nil); err != nil {
 			return fmt.Errorf("linking %s: %w", st.Service, err)
 		}
+	}
+	if err := c.connectRest(&plan, pasted); err != nil {
+		return err
 	}
 	// Each database set up is tested at once, from the gateway, so a
 	// firewall or a wrong password shows now rather than at the first query.
@@ -488,6 +508,18 @@ func (c *ctx) initEnv(args []string) error {
 	defer c.offerConnect(plan.Env, filepath.Dir(plan.File))
 	return c.emit(plan, func(w io.Writer) {
 		fmt.Fprintf(w, "Done: %s is set up.\n", plan.Env)
+		for _, r := range plan.Reuse {
+			if r.Done {
+				fmt.Fprintf(w, "%s: linked the saved key %q\n", r.Service, r.Key)
+			}
+		}
+		for _, m := range plan.Missing {
+			if m.Done {
+				fmt.Fprintf(w, "%s: saved the key you pasted and linked it\n", m.Service)
+			} else {
+				fmt.Fprintf(w, "%s: still no key for %s: add it with keystub keys add %s, or on the environment's Variables page in the dashboard\n", m.Service, m.Var, m.Service)
+			}
+		}
 		for _, d := range plan.Checks {
 			mark := "ok"
 			if !d.OK {
@@ -647,15 +679,18 @@ func (c *ctx) printPlan(w io.Writer, plan initPlan) {
 		}
 		fmt.Fprintf(w, "  - %s: %s\n", st.Service, strings.Join(do, ", "))
 	}
+	c.printConnect(w, plan)
 	for _, s := range plan.Skipped {
 		fmt.Fprintf(w, "  - %s left alone: %s\n", s.Var, s.Reason)
 	}
-	if plan.WriteEnv && len(plan.Steps) > 0 {
+	if plan.WriteEnv && (len(plan.Steps) > 0 || len(plan.Reuse) > 0) {
 		fmt.Fprintf(w, "  - put a new token in %s, setting %s (the file is copied to %s first)\n", plan.File, strings.Join(plan.WriteVars, ", "), c.backupDir())
 	} else {
 		fmt.Fprintf(w, "  - %s isn't changed\n", plan.File)
 	}
-	if !plan.Changes {
+	if !plan.Changes && len(plan.Missing) > 0 {
+		fmt.Fprintln(w, "Nothing init can do from the file: the keys above are still missing.")
+	} else if !plan.Changes {
 		fmt.Fprintln(w, "Nothing to do: it's set up already.")
 	}
 	if plan.DryRun {
