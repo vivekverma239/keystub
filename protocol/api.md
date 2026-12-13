@@ -6,6 +6,7 @@ The JSON API that the `keystub` CLI, scripts and agents use to manage an account
 
 What this page adds to, or changes in, the contract as first agreed, newest first:
 
+0. **Connecting a project (hosted only, for now):** `POST /api/connect/plan` and `POST /api/connect`, below. On hosted, an API key for every environment may now add projects and environments (still not set limits), and a saved key may carry a `ref`.
 1. **What hosted does differently:**
    - **Versions** of saved keys and links only go up, and may skip numbers: hosted's edge hands them out, so a refused write or a database rollback leaves a gap. On hosted, a link's version also goes up when it is removed and when its environment is deleted, so an old link can't be brought back.
    - **Deleting an environment or a service** may take hosted several requests. The answer then has `remaining`, the number of changes still to reach the edge: send the service's `DELETE` again, or `POST /api/environments/{env}/resync` for the deleted environment, until it is 0. The CLI does this. Self-hosted finishes in one request and leaves `remaining` out.
@@ -48,7 +49,7 @@ What this page adds to, or changes in, the contract as first agreed, newest firs
 ```
 Limits   = {"dailyRequests": int, "perMinute": int}           0 means none
 Key      = {"id": "key_…", "name", "service", "version", "setAt",
-            "limits": Limits | null, "linkedIn": [env]}
+            "limits": Limits | null, "linkedIn": [env], "ref": string | null}
 Link     = {"env", "service", "key": {"id", "name"}, "version", "setAt"}
 Token    = {"id", "name", "env", "kind": "environment" | "service",
             "service": id | null, "limits": Limits, "expiresAt", "revokedAt",
@@ -79,7 +80,7 @@ NewToken = Token + {"token": "sk-stub-…"}
 
 ```
 GET    /api/keys                 -> 200 {"keys": [Key]}
-POST   /api/keys                 {"service", "name", "value", "limits"?}
+POST   /api/keys                 {"service", "name", "value", "limits"?, "ref"?}
                                  -> 201 {"key": Key}
 GET    /api/keys/{id}            -> 200 {"key": Key}
 PUT    /api/keys/{id}/value      {"value"} -> 200 {"key": Key}        a higher version
@@ -89,6 +90,7 @@ DELETE /api/keys/{id}            -> 200 {"ok": true}
 ```
 
 - `GET /api/keys` is sorted by service, then name.
+- `ref` is the caller's own name for the key (letters, digits and `:._-`, at most 128), such as Fury's connection ID. It is unique among the account's live keys: a second key with it gets 409. `POST /api/connect` finds a key by it.
 - `POST` with a name the service already has gets 409. A service that doesn't exist gets 404.
 - `PATCH` with `"limits": null` clears the key's limits; leaving `limits` out leaves them as they are.
 - A linked key can't be deleted: unlink it everywhere first. The 409 names the environments it is still linked in.
@@ -143,6 +145,43 @@ GET /api/ca.pem                    -> 200 the CA certificate (PEM)
   - `setup` is what a box needs to use an environment by quick start: one line per variable of each linked service, with `<token>` where the token goes, e.g. `OPENAI_BASE_URL=https://edge…/s/openai/v1` and `OPENAI_API_KEY=<token>`.
   - `gatewayUrl` and `remoteProxyLines` are for the hosted remote proxy, and null where there is none.
 - **CA:** `ca.pem` is the CA a box trusts to use the remote proxy (hosted: the account's) or the local proxy (self-hosted: the server's).
+
+## Connecting a project (hosted only, for now)
+
+Two calls set up an environment for a repository: what it takes, then doing it. Fury, the dashboard and `keystub init` use the same pair.
+
+```
+POST /api/connect/plan  {"env": "acme/dev", "variables"?: [name], "services"?: [id]}
+                        -> 200 {"env": {"id", "exists": bool}, "items": [PlanItem]}
+
+PlanItem = {"variable": name | null, "service": {"id", "name", "kind", "protection"} | null,
+            "status": "linked" | "reuse" | "paste" | "filled" | "not-secret" | "unknown",
+            "linked"?: {"id", "name"},
+            "reuse"?: [{"id", "name", "linkedIn": [env]}],
+            "paste"?: {"fields": [{"name", "label", "secret": bool}], "getItAt": url | null},
+            "also"?: [service id]}
+
+POST /api/connect       {"env": "acme/dev", "items": [Item], "create"?: true, "replace"?: false}
+                        Idempotency-Key: <8–128 of A-Z a-z 0-9 . _ : ->   (optional)
+                        -> 200 {"env", "created": bool, "items": [{"service", "key"?: {"id", "name"},
+                                 "result": "linked" | "unchanged" | "saved-and-linked" | "error",
+                                 "error"?: {"status", "message", "saved"?, "resync"?}}]}
+
+Item = {"service", "key": id}                                  link a saved key
+     | {"service", "name", "value", "ref"?, …key fields}       save a pasted key and link it
+     | {"service", "ref"}                                      link the key saved with ref
+```
+
+- **`env`** is `<project>/<environment>` as their IDs: lower-case letters, digits and single dashes (`acme/dev`, not `acme_app/Dev`).
+- **Plan** writes nothing. An environment that doesn't exist yet reads as empty (`exists: false`).
+  - `variables` are names from a `.env.example` or the code; `services` are service IDs or provider IDs from a repository scan (`cloudflare`, `fly` and `railway` name their short-lived services). At most 200 in all. One item per name, in the order asked, variables first.
+  - `linked`: the service is linked in the environment, to `linked`. `reuse`: it isn't, and `reuse` lists the saved keys for it, newest first. `paste`: there is none; `fields` are what to send in a connect item (the names `POST /api/keys` takes), `getItAt` where to make one.
+  - `filled`: a variable the service sets itself once linked (`OPENAI_BASE_URL`, `FLY_APP`). `not-secret`: config that stays in the repository's `.env` (`NEXT_PUBLIC_*`, `VITE_*`, `PORT`, `LOG_LEVEL`…). `unknown`: no service has it.
+  - When several services have a variable, the first is one linked in the environment, then one with saved keys, then one that hands the box a short-lived or real credential (a deploy CLI needs one) over a stand-in; `also` names the others.
+- **Connect** makes the project and environment unless `create` is false (then a missing one is 404), and goes through the items one by one. One that fails is reported (`result: "error"`) and the rest still go; the call is still 200. A request that is malformed as a whole (no items, an item with both `key` and `value`, a service twice, more than 10 items) is 400 and changes nothing.
+  - `unchanged`: the key was linked already. A service linked to another key is an error (409) unless `replace` is true. Connect makes no service tokens: one environment token covers them.
+  - **Retries are safe.** Linking the key already linked changes nothing, and an item with a `ref` that a live key has uses that key (its value as it is; replace a value with `PUT /api/keys/{id}/value`). With an `Idempotency-Key`, a call that finished with no error item is answered again as it was for 24 hours; the same key with another request is 409. Requests are kept without their values.
+  - **Who:** a signed-in owner, or an API key for every environment, may make environments and save keys. An API key limited to environments gets 403.
 
 ## CLI device login (hosted only)
 
