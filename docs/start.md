@@ -25,7 +25,12 @@ reads them itself. Add `--json` to every command.
    which keys and secrets it would save and link, and into which
    environment. It reads `.env` (or `.env.local`, or the names in
    `.env.example`, or, with none of those, the variables the code reads),
-   and says what it leaves alone. Nothing changes yet.
+   and says what it leaves alone. Nothing changes yet. On the hosted
+   service it also lists `reuse` (a key the person saved for another
+   project, linked too) and `missing` (keys no file holds: tell the person
+   each one's `howTo` steps and `getItAt` link; they can paste it at the
+   terminal when they run init themselves, or on the environment's
+   Variables page in the dashboard).
 
 4. **Save them.** On their yes: `keystub init --yes --json`.
 

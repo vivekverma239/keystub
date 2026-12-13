@@ -23,6 +23,10 @@ type fakeDBHosted struct {
 	tested []string
 	result map[string]map[string]any // service -> the test's answer
 	env    bool
+	// The connect plan's items, and what POST /api/connect was sent.
+	planItems []any
+	connected []map[string]any
+	asked     []string
 }
 
 func newFakeDBHosted(t *testing.T) *fakeDBHosted {
@@ -100,6 +104,43 @@ func newFakeDBHosted(t *testing.T) *fakeDBHosted {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "protocol": svc, "host": "db.example.com", "server": "PostgreSQL 17.2", "ms": 42})
+	})
+	mux.HandleFunc("POST /api/services", func(w http.ResponseWriter, r *http.Request) {
+		var in map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		_ = json.NewEncoder(w).Encode(map[string]any{"service": map[string]any{"id": in["catalog"]}})
+	})
+	mux.HandleFunc("POST /api/connect/plan", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Variables []string `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.asked = in.Variables
+		items := f.planItems
+		if items == nil {
+			items = []any{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"env": map[string]any{"id": "shop/dev", "exists": f.env}, "items": items})
+	})
+	mux.HandleFunc("POST /api/connect", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Items []map[string]any `json:"items"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.connected = append(f.connected, in.Items...)
+		var out []any
+		for _, it := range in.Items {
+			if it["value"] == "bad" {
+				out = append(out, map[string]any{"service": it["service"], "result": "error", "error": map[string]any{"status": 400, "message": "that isn't a token"}})
+				continue
+			}
+			out = append(out, map[string]any{"service": it["service"], "result": "saved-and-linked"})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"env": "shop/dev", "created": false, "items": out})
 	})
 	mux.HandleFunc("GET /api/environments/shop/dev/setup", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{}`) })
 	f.srv = httptest.NewServer(mux)
